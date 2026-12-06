@@ -69,5 +69,27 @@ The application can read credentials from the web UI (`Settings` tab) or via env
 
 ---
 
+## 📚 Citation
+
+If you use this software in research, institutional assessments, or publications, please cite it as:
+
+```text
+Jarrín-V., P. (2026). Scopus Scientometrics & Aesthetic Graph Studio [Computer software]. GitHub. https://github.com/PJV-Ecu/scopus-scientometrics-studio
+```
+
+**BibTeX:**
+```bibtex
+@software{jarrin_v_2026_scopus_studio,
+  author       = {Jarrín-V., Pablo},
+  title        = {{Scopus Scientometrics \& Aesthetic Graph Studio}},
+  year         = {2026},
+  publisher    = {GitHub},
+  url          = {https://github.com/PJV-Ecu/scopus-scientometrics-studio},
+  license      = {AGPL-3.0}
+}
+```
+
+---
+
 ## 📄 License
 This project is open-source and licensed under the [GNU Affero General Public License v3.0 (GNU AGPLv3)](LICENSE).
