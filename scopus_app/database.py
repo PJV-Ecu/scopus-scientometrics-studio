@@ -9,6 +9,7 @@ rather than fragile institution name strings.
 
 import csv
 import gzip
+import json
 import os
 import re
 import sqlite3
@@ -18,6 +19,8 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+
+APP_VERSION = "1.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = BASE_DIR.parent
@@ -261,6 +264,174 @@ def normalize_afids(raw: Any) -> list[str]:
 def format_afids(raw: Any) -> str:
     """Serialize normalized Scopus AF-IDs as '; '-separated string."""
     return "; ".join(normalize_afids(raw))
+
+
+def parse_years_spec(raw: Any, max_years: int = 40) -> list[int]:
+    """
+    Parse any year specification (single year '2025', range '2020-2025',
+    mixed list '2018, 2020, 2022-2025', or list of ints/strings) into a sorted,
+    deduplicated list of 4-digit integer years.
+    """
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is not None:
+                tokens.extend(re.split(r"[,;\s]+", str(item).strip()))
+    else:
+        s = str(raw).strip()
+        if not s or s.upper() == "ALL":
+            return []
+        # Normalize spaces around range dashes so '2020 - 2025' stays one range token
+        s = re.sub(r"\s*([-–—]|\.\.)\s*", "-", s)
+        tokens = [t.strip() for t in re.split(r"[,;\s]+", s) if t.strip()]
+
+    years_set: set[int] = set()
+    for tok in tokens:
+        m_range = re.fullmatch(r"(\d{4})-(\d{4})", tok)
+        if m_range:
+            y1, y2 = int(m_range.group(1)), int(m_range.group(2))
+            lo, hi = min(y1, y2), max(y1, y2)
+            if 1900 <= lo <= 2100 and 1900 <= hi <= 2100:
+                for y in range(lo, min(hi, lo + max_years - 1) + 1):
+                    years_set.add(y)
+            continue
+        if re.fullmatch(r"\d{4}", tok):
+            y = int(tok)
+            if 1900 <= y <= 2100:
+                years_set.add(y)
+
+    return sorted(years_set)[:max_years]
+
+
+def format_years_label(years: list[int]) -> str:
+    """Format a sorted list of years compactly (e.g., [2021..2025] -> '2021-2025')."""
+    clean = sorted({int(y) for y in years if 1900 <= int(y) <= 2100})
+    if not clean:
+        return ""
+    if len(clean) == 1:
+        return str(clean[0])
+
+    ranges: list[str] = []
+    start = prev = clean[0]
+    for y in clean[1:]:
+        if y == prev + 1:
+            prev = y
+        else:
+            ranges.append(f"{start}-{prev}" if prev > start else str(start))
+            start = prev = y
+    ranges.append(f"{start}-{prev}" if prev > start else str(start))
+    return ", ".join(ranges)
+
+
+MONTH_ABBR_ES = {
+    1: "Ene",
+    2: "Feb",
+    3: "Mar",
+    4: "Abr",
+    5: "May",
+    6: "Jun",
+    7: "Jul",
+    8: "Ago",
+    9: "Sep",
+    10: "Oct",
+    11: "Nov",
+    12: "Dic",
+}
+
+MONTH_EN_TOKENS = {
+    1: ("January", "Jan"),
+    2: ("February", "Feb"),
+    3: ("March", "Mar"),
+    4: ("April", "Apr"),
+    5: ("May", "May"),
+    6: ("June", "Jun"),
+    7: ("July", "Jul"),
+    8: ("August", "Aug"),
+    9: ("September", "Sep"),
+    10: ("October", "Oct"),
+    11: ("November", "Nov"),
+    12: ("December", "Dec"),
+}
+
+
+def parse_months_spec(raw: Any) -> list[int]:
+    """
+    Parse a month specification (e.g., [1, 2, 3], '1-6', '1, 3, 5', 'ALL')
+    into a sorted, deduplicated list of integer months in 1..12.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str) and raw.strip().upper() == "ALL":
+        return list(range(1, 13))
+
+    tokens: list[str] = []
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is not None:
+                tokens.extend(re.split(r"[,;\s]+", str(item).strip()))
+    else:
+        s = str(raw).strip()
+        if not s:
+            return []
+        s = re.sub(r"\s*([-–—]|\.\.)\s*", "-", s)
+        tokens = [t.strip() for t in re.split(r"[,;\s]+", s) if t.strip()]
+
+    name_to_num = {}
+    for m_num, abbr_es in MONTH_ABBR_ES.items():
+        name_to_num[abbr_es.lower()] = m_num
+    for m_num, (full_en, abbr_en) in MONTH_EN_TOKENS.items():
+        name_to_num[full_en.lower()] = m_num
+        name_to_num[abbr_en.lower()] = m_num
+
+    months_set: set[int] = set()
+    for tok in tokens:
+        m_range = re.fullmatch(r"(\d{1,2})-(\d{1,2})", tok)
+        if m_range:
+            m1, m2 = int(m_range.group(1)), int(m_range.group(2))
+            lo, hi = min(m1, m2), max(m1, m2)
+            for m in range(max(1, lo), min(12, hi) + 1):
+                months_set.add(m)
+            continue
+        if re.fullmatch(r"\d{1,2}", tok):
+            m = int(tok)
+            if 1 <= m <= 12:
+                months_set.add(m)
+            continue
+        low = tok.lower().rstrip(".")
+        if low in name_to_num:
+            months_set.add(name_to_num[low])
+
+    return sorted(months_set)
+
+
+def format_months_label_es(months: list[int]) -> str:
+    """Format a list of months in Spanish compactly (e.g., [1..12] -> 'Ene–Dic')."""
+    clean = sorted({int(m) for m in months if 1 <= int(m) <= 12})
+    if not clean:
+        return ""
+    if len(clean) == 1:
+        return MONTH_ABBR_ES[clean[0]]
+
+    ranges: list[str] = []
+    start = prev = clean[0]
+    for m in clean[1:]:
+        if m == prev + 1:
+            prev = m
+        else:
+            ranges.append(
+                f"{MONTH_ABBR_ES[start]}–{MONTH_ABBR_ES[prev]}"
+                if prev > start
+                else MONTH_ABBR_ES[start]
+            )
+            start = prev = m
+    ranges.append(
+        f"{MONTH_ABBR_ES[start]}–{MONTH_ABBR_ES[prev]}"
+        if prev > start
+        else MONTH_ABBR_ES[start]
+    )
+    return ", ".join(ranges)
 
 
 def compute_entity_uid(ror_id: str = "", afid: str = "", fallback_code: str = "") -> str:
@@ -728,6 +899,63 @@ def _migrate_schema_and_entities(conn: sqlite3.Connection) -> None:
                 ),
             )
 
+    # Upgrade comparison_runs for v1.1 multi-year & monthly timeline support
+    _ensure_column(cur, "comparison_runs", "is_multi_year", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(cur, "comparison_runs", "years_json", "TEXT DEFAULT ''")
+    _ensure_column(cur, "comparison_runs", "granularity", "TEXT NOT NULL DEFAULT 'year'")
+    _ensure_column(cur, "comparison_runs", "months_json", "TEXT DEFAULT ''")
+    _ensure_column(cur, "comparison_runs", "periods_json", "TEXT DEFAULT ''")
+
+    cur.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS comparison_yearly_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            entity_uid TEXT DEFAULT '',
+            ror_id TEXT DEFAULT '',
+            afid TEXT DEFAULT '',
+            acronym TEXT DEFAULT '',
+            institution_name TEXT NOT NULL,
+            category TEXT DEFAULT 'University',
+            inst_type TEXT DEFAULT 'Public',
+            city TEXT DEFAULT '',
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL DEFAULT 0,
+            period_key TEXT DEFAULT '',
+            total_results INTEGER NOT NULL DEFAULT 0,
+            query_used TEXT DEFAULT '',
+            FOREIGN KEY (run_id) REFERENCES comparison_runs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_comp_yearly_run ON comparison_yearly_items(run_id, year);
+        CREATE INDEX IF NOT EXISTS idx_comp_yearly_uid ON comparison_yearly_items(run_id, entity_uid);
+        """
+    )
+    _ensure_column(cur, "comparison_yearly_items", "month", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(cur, "comparison_yearly_items", "period_key", "TEXT DEFAULT ''")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_comp_yearly_period ON comparison_yearly_items(run_id, period_key)")
+    cur.execute(
+        """
+        UPDATE comparison_yearly_items
+        SET period_key = CASE
+            WHEN month > 0 THEN printf('%04d-%02d', year, month)
+            ELSE CAST(year AS TEXT)
+        END
+        WHERE period_key IS NULL OR period_key = ''
+        """
+    )
+
+    # Backfill years_json on existing comparison_runs where missing
+    existing_runs = cur.execute(
+        "SELECT id, year, years_json FROM comparison_runs WHERE years_json IS NULL OR years_json = ''"
+    ).fetchall()
+    for er in existing_runs:
+        parsed_yrs = parse_years_spec(er["year"])
+        if len(parsed_yrs) == 1:
+            cur.execute(
+                "UPDATE comparison_runs SET years_json = ?, is_multi_year = 0 WHERE id = ?",
+                (json.dumps(parsed_yrs), er["id"]),
+            )
+
     # Upgrade comparison_items and harvest_datasets with persistent entity identifier columns
     for tbl in ("comparison_items", "harvest_datasets"):
         _ensure_column(cur, tbl, "entity_uid", "TEXT DEFAULT ''")
@@ -823,7 +1051,31 @@ def init_db() -> None:
             category_filter TEXT DEFAULT 'ALL',
             reference_line REAL DEFAULT 0,
             source TEXT DEFAULT 'scopus_api',
+            is_multi_year INTEGER NOT NULL DEFAULT 0,
+            years_json TEXT DEFAULT '',
+            granularity TEXT NOT NULL DEFAULT 'year',
+            months_json TEXT DEFAULT '',
+            periods_json TEXT DEFAULT '',
             created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS comparison_yearly_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            entity_uid TEXT DEFAULT '',
+            ror_id TEXT DEFAULT '',
+            afid TEXT DEFAULT '',
+            acronym TEXT DEFAULT '',
+            institution_name TEXT NOT NULL,
+            category TEXT DEFAULT 'University',
+            inst_type TEXT DEFAULT 'Public',
+            city TEXT DEFAULT '',
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL DEFAULT 0,
+            period_key TEXT DEFAULT '',
+            total_results INTEGER NOT NULL DEFAULT 0,
+            query_used TEXT DEFAULT '',
+            FOREIGN KEY (run_id) REFERENCES comparison_runs(id) ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS comparison_items (

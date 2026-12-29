@@ -22,13 +22,19 @@ from typing import Any, Optional
 from xml.sax.saxutils import escape as xml_escape
 
 from database import (
+    MONTH_ABBR_ES,
+    MONTH_EN_TOKENS,
     detect_workspace_api_key,
     find_institution,
     format_afids,
+    format_months_label_es,
+    format_years_label,
     get_connection,
     normalize_afids,
     normalize_ror_id,
     normalize_text,
+    parse_months_spec,
+    parse_years_spec,
     upsert_institution,
 )
 
@@ -200,9 +206,71 @@ def _build_ror_fallback_clause(entity: dict, default_country: str = "Ecuador") -
     return "(" + " AND ".join(subclauses) + ")" if len(subclauses) > 1 else subclauses[0]
 
 
+def build_pubyear_clause(year_spec: Any) -> str:
+    """
+    Convert a single year, year range, or non-contiguous year list into valid
+    Elsevier Scopus Boolean PUBYEAR syntax.
+    """
+    if year_spec is None:
+        return ""
+    if isinstance(year_spec, str) and year_spec.strip().upper() in ("", "ALL"):
+        return ""
+
+    years = parse_years_spec(year_spec)
+    if not years:
+        raw_y = str(year_spec).strip()
+        return f"PUBYEAR = {raw_y}" if raw_y else ""
+
+    if len(years) == 1:
+        return f"PUBYEAR = {years[0]}"
+
+    # Group contiguous year spans
+    spans: list[tuple[int, int]] = []
+    start = prev = years[0]
+    for y in years[1:]:
+        if y == prev + 1:
+            prev = y
+        else:
+            spans.append((start, prev))
+            start = prev = y
+    spans.append((start, prev))
+
+    parts: list[str] = []
+    for lo, hi in spans:
+        if lo == hi:
+            parts.append(f"PUBYEAR = {lo}")
+        elif hi == lo + 1 and len(spans) > 1:
+            parts.append(f"PUBYEAR = {lo} OR PUBYEAR = {hi}")
+        else:
+            parts.append(f"(PUBYEAR > {lo - 1} AND PUBYEAR < {hi + 1})")
+
+    if len(parts) == 1:
+        return parts[0]
+    return "(" + " OR ".join(parts) + ")"
+
+
+def build_pubdatetxt_clause(months_spec: Any) -> str:
+    """
+    Build a Scopus Boolean `PUBDATETXT(...)` clause for a subset of months (1..12).
+    Used for explicit Boolean queries and >4,800-record fallback.
+    """
+    months = parse_months_spec(months_spec)
+    if not months or len(months) >= 12:
+        return ""
+    sub: list[str] = []
+    for m in months:
+        full_en, abbr_en = MONTH_EN_TOKENS[m]
+        if full_en.lower() == abbr_en.lower():
+            sub.append(f"PUBDATETXT({full_en})")
+        else:
+            sub.append(f"PUBDATETXT({full_en}) OR PUBDATETXT({abbr_en})")
+    joined = " OR ".join(sub)
+    return f"({joined})" if (" OR " in joined) else joined
+
+
 def build_scopus_query(
     entity_ref: Any = None,
-    year: str = "2025",
+    year: Any = "2025",
     subj_area: str = "ALL",
     open_access_only: bool = False,
     afid: str = "",
@@ -210,6 +278,8 @@ def build_scopus_query(
     extra_filter: str = "",
     country_filter: str = "Ecuador",
     institution_name: str = "",
+    months: Any = None,
+    include_month_clause: bool = False,
 ) -> str:
     """
     Build a canonical Scopus boolean search query defined by Scopus AF-ID or ROR ID.
@@ -270,17 +340,14 @@ def build_scopus_query(
     if subj_area and subj_area.upper().strip() != "ALL":
         clauses.append(f"SUBJAREA({subj_area.upper().strip()})")
 
-    if year and str(year).strip().upper() != "ALL":
-        y_str = str(year).strip()
-        if "-" in y_str:
-            parts = [p.strip() for p in y_str.split("-") if p.strip().isdigit()]
-            if len(parts) == 2:
-                y1, y2 = int(parts[0]), int(parts[1])
-                clauses.append(f"PUBYEAR > {y1 - 1} AND PUBYEAR < {y2 + 1}")
-            else:
-                clauses.append(f"PUBYEAR = {y_str}")
-        else:
-            clauses.append(f"PUBYEAR = {y_str}")
+    pubyear_clause = build_pubyear_clause(year)
+    if pubyear_clause:
+        clauses.append(pubyear_clause)
+
+    if include_month_clause and months:
+        m_clause = build_pubdatetxt_clause(months)
+        if m_clause:
+            clauses.append(m_clause)
 
     if open_access_only:
         clauses.append("ACCESSTYPE(OA)")
@@ -300,6 +367,7 @@ def scopus_api_request(
     start: int = 0,
     max_retries: int = 3,
     endpoint_url: str = SCOPUS_SEARCH_URL,
+    extra_params: Optional[dict] = None,
 ) -> dict:
     """
     Execute a single Elsevier Scopus API call with retry on transient errors (429/5xx)
@@ -315,6 +383,10 @@ def scopus_api_request(
     }
     if endpoint_url == SCOPUS_SEARCH_URL:
         params["view"] = view
+    if extra_params:
+        for pk, pv in extra_params.items():
+            if pv is not None and str(pv) != "":
+                params[str(pk)] = str(pv)
 
     url = f"{endpoint_url}?{urllib.parse.urlencode(params)}"
     headers = {
@@ -989,18 +1061,286 @@ def start_afid_sync_job(payload: dict) -> str:
     return job_id
 
 
+def _extract_verified_pubyear_facets(
+    search_results: dict,
+    target_years: list[int],
+    expected_total: int,
+) -> Optional[dict[int, int]]:
+    """
+    Extract per-year publication counts from an Elsevier `pubyear` facet response,
+    returning a verified `{year: count}` map ONLY when the facet counts sum identically
+    to `expected_total` across `target_years` (or when `expected_total == 0`).
+    """
+    if expected_total == 0:
+        return {int(y): 0 for y in target_years}
+
+    facet_obj = search_results.get("facet")
+    if not isinstance(facet_obj, dict):
+        return None
+
+    categories = facet_obj.get("category", [])
+    if isinstance(categories, dict):
+        categories = [categories]
+    if not isinstance(categories, list):
+        return None
+
+    target_set = {int(y) for y in target_years}
+    for cat in categories:
+        if not isinstance(cat, dict):
+            continue
+        if str(cat.get("name", "")).strip().lower() != "pubyear":
+            continue
+        items = cat.get("item", [])
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            return None
+
+        parsed_counts: dict[int, int] = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            val_str = str(it.get("value", "")).strip()
+            hit_str = str(it.get("hitCount", "0")).strip()
+            if not (val_str.isdigit() and hit_str.isdigit()):
+                return None
+            yr_val = int(val_str)
+            cnt_val = int(hit_str)
+            if cnt_val > 0 and yr_val not in target_set:
+                return None
+            if yr_val in target_set:
+                parsed_counts[yr_val] = parsed_counts.get(yr_val, 0) + cnt_val
+
+        if sum(parsed_counts.values()) == expected_total:
+            return {int(y): parsed_counts.get(int(y), 0) for y in target_years}
+
+    return None
+
+
+def _extract_month_from_scopus_entry(entry: dict) -> int:
+    """
+    Extract 1..12 publication month from a Scopus Search entry using `prism:coverDate`
+    (ISO YYYY-MM-DD), falling back to `prism:coverDisplayDate` or month 1 for annual issues.
+    Returns 0 if the entry is an empty-result sentinel.
+    """
+    if not isinstance(entry, dict) or entry.get("error"):
+        return 0
+    cover = str(entry.get("prism:coverDate", "") or "").strip()
+    if cover:
+        m_iso = re.match(r"^(\d{4})-(\d{2})", cover)
+        if m_iso:
+            mm = int(m_iso.group(2))
+            if 1 <= mm <= 12:
+                return mm
+            return 1
+
+    disp = str(entry.get("prism:coverDisplayDate", "") or "").lower()
+    if disp:
+        for m_num, (full_en, abbr_en) in MONTH_EN_TOKENS.items():
+            if re.search(rf"\b({full_en.lower()}|{abbr_en.lower()})\b", disp):
+                return m_num
+
+    if entry.get("eid") or entry.get("dc:identifier") or entry.get("dc:title"):
+        return 1
+    return 0
+
+
+def _scopus_coverdate_page_request(
+    yr_query: str,
+    start: int,
+    desired_count: int,
+    api_key: str,
+    inst_token: str,
+    page_cfg: dict,
+) -> dict:
+    """
+    Request a lightweight page of Scopus entries (`prism:coverDate,eid`) with automatic
+    adaptation if the API key tier restricts `field=` or `count=200`.
+    """
+    while True:
+        eff_count = min(desired_count, page_cfg["page_size"])
+        extra = {"field": "prism:coverDate,eid"} if page_cfg.get("field_ok", True) else None
+        try:
+            return scopus_api_request(
+                query=yr_query,
+                api_key=api_key,
+                inst_token=inst_token,
+                view="STANDARD",
+                count=eff_count,
+                start=start,
+                extra_params=extra,
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "HTTP 400" in msg:
+                if page_cfg.get("field_ok", True):
+                    page_cfg["field_ok"] = False
+                    continue
+                if page_cfg["page_size"] > 100:
+                    page_cfg["page_size"] = 100
+                    continue
+                if page_cfg["page_size"] > 25:
+                    page_cfg["page_size"] = 25
+                    continue
+            raise
+
+
+def _fetch_year_monthly_counts_for_entity(
+    entity: dict,
+    yr: int,
+    selected_months: list[int],
+    subj_area: str,
+    open_access_only: bool,
+    api_key: str,
+    inst_token: str,
+    sleep_time: float,
+    page_cfg: dict,
+    cancel_check=None,
+    progress_cb=None,
+) -> dict[int, int]:
+    """
+    Compute exact monthly publication counts (1..12) for `(entity, yr)` from Scopus
+    `prism:coverDate` (`YYYY-MM-DD`), ensuring monthly counts sum identically to `PUBYEAR = yr`.
+    """
+    yr_query = build_scopus_query(
+        entity_ref=entity,
+        year=str(yr),
+        subj_area=subj_area,
+        open_access_only=open_access_only,
+    )
+    resp0 = _scopus_coverdate_page_request(
+        yr_query=yr_query,
+        start=0,
+        desired_count=page_cfg["page_size"],
+        api_key=api_key,
+        inst_token=inst_token,
+        page_cfg=page_cfg,
+    )
+    sr0 = resp0.get("search-results", {})
+    total_yr = int(sr0.get("opensearch:totalResults", 0) or 0)
+    counts = {m: 0 for m in range(1, 13)}
+    if total_yr == 0:
+        return counts
+
+    # Fallback only if an entity exceeds Scopus's 5,000-record pagination offset limit
+    if total_yr > 4800:
+        for m in selected_months:
+            if cancel_check and cancel_check():
+                return counts
+            mq = build_scopus_query(
+                entity_ref=entity,
+                year=str(yr),
+                subj_area=subj_area,
+                open_access_only=open_access_only,
+                months=[m],
+                include_month_clause=True,
+            )
+            rm = scopus_api_request(
+                query=mq,
+                api_key=api_key,
+                inst_token=inst_token,
+                view="STANDARD",
+                count=1,
+                start=0,
+            )
+            counts[m] = int(rm.get("search-results", {}).get("opensearch:totalResults", 0) or 0)
+            if sleep_time > 0:
+                time.sleep(min(sleep_time, 1.0))
+        return counts
+
+    entries0 = sr0.get("entry", [])
+    if isinstance(entries0, dict):
+        entries0 = [entries0]
+    fetched = 0
+    for ent in entries0:
+        mm = _extract_month_from_scopus_entry(ent)
+        if mm > 0:
+            counts[mm] = counts.get(mm, 0) + 1
+            fetched += 1
+
+    while fetched < total_yr and fetched > 0:
+        if cancel_check and cancel_check():
+            return counts
+        if progress_cb:
+            progress_cb(fetched, total_yr)
+        if sleep_time > 0:
+            time.sleep(min(sleep_time, 0.4))
+
+        resp_n = _scopus_coverdate_page_request(
+            yr_query=yr_query,
+            start=fetched,
+            desired_count=min(page_cfg["page_size"], total_yr - fetched),
+            api_key=api_key,
+            inst_token=inst_token,
+            page_cfg=page_cfg,
+        )
+        entries_n = resp_n.get("search-results", {}).get("entry", [])
+        if isinstance(entries_n, dict):
+            entries_n = [entries_n]
+        step_added = 0
+        for ent in entries_n:
+            mm = _extract_month_from_scopus_entry(ent)
+            if mm > 0:
+                counts[mm] = counts.get(mm, 0) + 1
+                step_added += 1
+        if step_added == 0:
+            break
+        fetched += step_added
+
+    return counts
+
+
 def start_comparison_job(payload: dict) -> str:
     """
-    Launch a background job to query Scopus total publication counts across a list of
-    entities defined by canonical identifiers (`entity_uid`, `afid`, or `ror_id`).
+    Launch a background job to query Scopus publication counts across a list of
+    entities defined by canonical identifiers (`entity_uid`, `afid`, or `ror_id`),
+    supporting single-year, multi-year, and month-atomized (`YYYY-MM`) timelines (v1.1).
     """
     job_id = str(uuid.uuid4())[:8]
     entity_refs = payload.get("entity_ids") or payload.get("institutions") or []
-    year = str(payload.get("year", "2025")).strip()
+    raw_years = payload.get("years") if payload.get("years") else payload.get("year", "2025")
+    years_list = parse_years_spec(raw_years)
+    if not years_list:
+        years_list = [2025]
+
+    enable_months = bool(payload.get("enable_months", False))
+    months_list = parse_months_spec(payload.get("months") or "1-12") if enable_months else []
+    if enable_months and not months_list:
+        months_list = list(range(1, 13))
+
+    base_year_label = format_years_label(years_list) if years_list else str(payload.get("year", "2025")).strip()
+    if enable_months:
+        months_label = format_months_label_es(months_list)
+        period_keys = [f"{yr:04d}-{m:02d}" for yr in years_list for m in months_list]
+        timeline_breakdown = bool(payload.get("timeline_breakdown", len(period_keys) > 1))
+        is_time_series = len(period_keys) > 1 and timeline_breakdown
+        granularity = "month" if is_time_series else "year"
+        year_label = f"{base_year_label} ({months_label})"
+    else:
+        months_label = ""
+        period_keys = [str(yr) for yr in years_list]
+        timeline_breakdown = bool(payload.get("timeline_breakdown", len(years_list) > 1))
+        is_time_series = len(years_list) > 1 and timeline_breakdown
+        granularity = "year"
+        year_label = base_year_label
+
     subj_area = str(payload.get("subj_area", "ALL")).strip()
     open_access_only = bool(payload.get("open_access_only", False))
-    title = payload.get("title") or f"Comparativa Institucional Scopus ({year} - {subj_area})"
-    subtitle = payload.get("subtitle") or f"Área: {subj_area} | Año: {year}"
+
+    if is_time_series and enable_months:
+        default_title = f"Evolución Mensual Scopus ({year_label} — {subj_area})"
+        default_subtitle = (
+            f"Serie temporal atomizada por mes ({len(period_keys)} periodos: {year_label}) | Área: {subj_area}"
+        )
+    elif is_time_series:
+        default_title = f"Evolución Temporal Scopus ({year_label} — {subj_area})"
+        default_subtitle = f"Serie de tiempo institucional ({len(years_list)} años: {year_label}) | Área: {subj_area}"
+    else:
+        default_title = f"Comparativa Institucional Scopus ({year_label} - {subj_area})"
+        default_subtitle = f"Área: {subj_area} | Periodo: {year_label}"
+
+    title = (payload.get("title") or "").strip() or default_title
+    subtitle = (payload.get("subtitle") or "").strip() or default_subtitle
     reference_line = float(payload.get("reference_line", 0) or 0)
     category_filter = payload.get("category_filter", "Custom")
 
@@ -1010,9 +1350,17 @@ def start_comparison_job(payload: dict) -> str:
         "status": "running",
         "title": title,
         "current": 0,
-        "total": len(entity_refs),
+        "total": max(1, len(entity_refs)),
         "percent": 0,
-        "message": "Iniciando consultas a Scopus por identificador (AF-ID / ROR)...",
+        "message": (
+            f"Iniciando serie mensual Scopus ({year_label}) por AF-ID / ROR..."
+            if enable_months
+            else (
+                f"Iniciando serie temporal Scopus ({year_label}) por AF-ID / ROR..."
+                if is_time_series
+                else "Iniciando consultas a Scopus por identificador (AF-ID / ROR)..."
+            )
+        ),
         "logs": [],
         "result_run_id": None,
         "cancelled": False,
@@ -1021,6 +1369,10 @@ def start_comparison_job(payload: dict) -> str:
     with JOBS_LOCK:
         JOBS[job_id] = job_state
 
+    def _is_cancelled() -> bool:
+        with JOBS_LOCK:
+            return bool(JOBS[job_id]["cancelled"])
+
     def _worker():
         settings = get_settings()
         api_key = payload.get("api_key") or settings.get("api_key", "")
@@ -1028,6 +1380,10 @@ def start_comparison_job(payload: dict) -> str:
         sleep_time = float(payload.get("sleep_time", settings.get("sleep_time", 0.5)) or 0.5)
 
         results = []
+        yearly_results = []
+        facets_supported: Optional[bool] = None
+        page_cfg = {"page_size": 200, "field_ok": True}
+
         for idx, raw_ref in enumerate(entity_refs):
             conn = get_connection()
             entity = find_institution(conn, raw_ref)
@@ -1076,28 +1432,251 @@ def start_comparison_job(payload: dict) -> str:
                 JOBS[job_id]["percent"] = int(round((idx / max(1, len(entity_refs))) * 100))
                 JOBS[job_id]["message"] = f"Consultando ({idx + 1}/{len(entity_refs)}): {label_tag}"
 
-            query = build_scopus_query(
+            period_query = build_scopus_query(
                 entity_ref=entity,
-                year=year,
+                year=years_list if len(years_list) >= 1 else base_year_label,
                 subj_area=subj_area,
                 open_access_only=open_access_only,
+                months=months_list if (enable_months and len(months_list) < 12) else None,
+                include_month_clause=bool(enable_months and len(months_list) < 12),
             )
 
-            try:
-                resp = scopus_api_request(
-                    query=query,
-                    api_key=api_key,
-                    inst_token=inst_token,
-                    view="STANDARD",
-                    count=1,
-                    start=0,
-                )
-                sr = resp.get("search-results", {})
-                total_res = int(sr.get("opensearch:totalResults", 0) or 0)
-                log_line = f"✓ {label_tag} ({entity['name']}): {total_res} publicaciones"
-            except Exception as exc:
+            if enable_months:
                 total_res = 0
-                log_line = f"✗ {label_tag}: Error ({str(exc)[:120]})"
+                fatal_err_m: Optional[Exception] = None
+                month_summary_parts = []
+                for y_idx, yr in enumerate(years_list):
+                    if _is_cancelled():
+                        with JOBS_LOCK:
+                            JOBS[job_id]["status"] = "cancelled"
+                            JOBS[job_id]["message"] = "Consulta cancelada por el usuario."
+                        return
+
+                    def _on_page_prog(fetched_n: int, tot_n: int, _yr=yr, _yi=y_idx):
+                        with JOBS_LOCK:
+                            frac = (idx + ((_yi + (fetched_n / max(1, tot_n))) / max(1, len(years_list)))) / max(
+                                1, len(entity_refs)
+                            )
+                            JOBS[job_id]["percent"] = int(round(frac * 100))
+                            JOBS[job_id]["message"] = (
+                                f"Atomizando meses ({idx + 1}/{len(entity_refs)}) · {_yr} "
+                                f"[{fetched_n}/{tot_n}]: {label_tag}"
+                            )
+
+                    with JOBS_LOCK:
+                        frac = (idx + (y_idx / max(1, len(years_list)))) / max(1, len(entity_refs))
+                        JOBS[job_id]["percent"] = int(round(frac * 100))
+                        JOBS[job_id]["message"] = (
+                            f"Consultando meses ({idx + 1}/{len(entity_refs)}) · Año {yr}: {label_tag}"
+                        )
+
+                    try:
+                        m_counts = _fetch_year_monthly_counts_for_entity(
+                            entity=entity,
+                            yr=yr,
+                            selected_months=months_list,
+                            subj_area=subj_area,
+                            open_access_only=open_access_only,
+                            api_key=api_key,
+                            inst_token=inst_token,
+                            sleep_time=sleep_time,
+                            page_cfg=page_cfg,
+                            cancel_check=_is_cancelled,
+                            progress_cb=_on_page_prog,
+                        )
+                    except Exception as exc_m:
+                        fatal_err_m = exc_m
+                        m_counts = {m: 0 for m in range(1, 13)}
+
+                    for m in months_list:
+                        c_val = int(m_counts.get(m, 0))
+                        total_res += c_val
+                        pkey = f"{yr:04d}-{m:02d}"
+                        if c_val > 0 and len(month_summary_parts) < 8:
+                            month_summary_parts.append(f"{pkey}:{c_val}")
+                        mq_audit = build_scopus_query(
+                            entity_ref=entity,
+                            year=str(yr),
+                            subj_area=subj_area,
+                            open_access_only=open_access_only,
+                            months=[m],
+                            include_month_clause=True,
+                        )
+                        yearly_results.append(
+                            {
+                                "entity_uid": entity.get("entity_uid", ""),
+                                "ror_id": entity.get("ror_id", ""),
+                                "afid": entity.get("afid", ""),
+                                "acronym": entity.get("acronym", ""),
+                                "institution_name": entity.get("name", ""),
+                                "category": entity.get("category", "University"),
+                                "inst_type": entity.get("inst_type", "Public"),
+                                "city": entity.get("city", ""),
+                                "year": int(yr),
+                                "month": int(m),
+                                "period_key": pkey,
+                                "total_results": c_val,
+                                "query_used": mq_audit,
+                            }
+                        )
+
+                    if fatal_err_m is not None and ("HTTP 401" in str(fatal_err_m) or isinstance(fatal_err_m, ValueError)):
+                        break
+                    if y_idx < len(years_list) - 1 and sleep_time > 0:
+                        time.sleep(min(sleep_time, 1.0))
+
+                if fatal_err_m is not None and total_res == 0:
+                    log_line = f"✗ {label_tag}: Error ({str(fatal_err_m)[:120]})"
+                else:
+                    sample_str = f" [{', '.join(month_summary_parts)}{'…' if len(month_summary_parts) >= 8 else ''}]" if month_summary_parts else ""
+                    log_line = f"✓ {label_tag} ({entity['name']}): {total_res} publicaciones en {len(period_keys)} meses{sample_str}"
+
+            elif is_time_series:
+                entity_year_counts: Optional[dict[int, int]] = None
+                fatal_err: Optional[Exception] = None
+
+                # Attempt 1-call verified pubyear facet query if supported or not yet tested
+                if facets_supported is not False:
+                    try:
+                        resp = scopus_api_request(
+                            query=period_query,
+                            api_key=api_key,
+                            inst_token=inst_token,
+                            view="STANDARD",
+                            count=1,
+                            start=0,
+                            extra_params={"facets": "pubyear(count=100)"},
+                        )
+                        sr = resp.get("search-results", {})
+                        total_multi = int(sr.get("opensearch:totalResults", 0) or 0)
+                        verified_map = _extract_verified_pubyear_facets(sr, years_list, total_multi)
+                        if verified_map is not None:
+                            if total_multi > 0:
+                                facets_supported = True
+                            entity_year_counts = verified_map
+                        else:
+                            facets_supported = False
+                    except ValueError as exc:
+                        fatal_err = exc
+                    except Exception as exc:
+                        msg_exc = str(exc)
+                        if "HTTP 401" in msg_exc or "Network connection error" in msg_exc:
+                            fatal_err = exc
+                        else:
+                            facets_supported = False
+
+                # Fallback: deterministic per-year PUBYEAR = YYYY queries
+                if entity_year_counts is None and fatal_err is None:
+                    entity_year_counts = {}
+                    for y_idx, yr in enumerate(years_list):
+                        with JOBS_LOCK:
+                            if JOBS[job_id]["cancelled"]:
+                                JOBS[job_id]["status"] = "cancelled"
+                                JOBS[job_id]["message"] = "Consulta cancelada por el usuario."
+                                return
+                            frac = (idx + (y_idx / max(1, len(years_list)))) / max(1, len(entity_refs))
+                            JOBS[job_id]["percent"] = int(round(frac * 100))
+                            JOBS[job_id]["message"] = (
+                                f"Consultando ({idx + 1}/{len(entity_refs)}) · Año {yr}: {label_tag}"
+                            )
+
+                        yr_query = build_scopus_query(
+                            entity_ref=entity,
+                            year=str(yr),
+                            subj_area=subj_area,
+                            open_access_only=open_access_only,
+                        )
+                        try:
+                            resp_y = scopus_api_request(
+                                query=yr_query,
+                                api_key=api_key,
+                                inst_token=inst_token,
+                                view="STANDARD",
+                                count=1,
+                                start=0,
+                            )
+                            sr_y = resp_y.get("search-results", {})
+                            entity_year_counts[yr] = int(sr_y.get("opensearch:totalResults", 0) or 0)
+                        except Exception as exc_y:
+                            fatal_err = exc_y
+                            entity_year_counts[yr] = 0
+                            if "HTTP 401" in str(exc_y) or isinstance(exc_y, ValueError):
+                                break
+
+                        if y_idx < len(years_list) - 1 and sleep_time > 0:
+                            time.sleep(min(sleep_time, 1.5))
+
+                if entity_year_counts is None:
+                    entity_year_counts = {yr: 0 for yr in years_list}
+                for yr in years_list:
+                    entity_year_counts.setdefault(yr, 0)
+
+                total_res = sum(entity_year_counts.values())
+                if fatal_err is not None and total_res == 0:
+                    log_line = f"✗ {label_tag}: Error ({str(fatal_err)[:120]})"
+                else:
+                    yr_breakdown = ", ".join(f"{yr}:{entity_year_counts[yr]}" for yr in years_list)
+                    log_line = f"✓ {label_tag} ({entity['name']}): {total_res} total [{yr_breakdown}]"
+
+                for yr in years_list:
+                    yr_q = build_scopus_query(
+                        entity_ref=entity,
+                        year=str(yr),
+                        subj_area=subj_area,
+                        open_access_only=open_access_only,
+                    )
+                    yearly_results.append(
+                        {
+                            "entity_uid": entity.get("entity_uid", ""),
+                            "ror_id": entity.get("ror_id", ""),
+                            "afid": entity.get("afid", ""),
+                            "acronym": entity.get("acronym", ""),
+                            "institution_name": entity.get("name", ""),
+                            "category": entity.get("category", "University"),
+                            "inst_type": entity.get("inst_type", "Public"),
+                            "city": entity.get("city", ""),
+                            "year": int(yr),
+                            "month": 0,
+                            "period_key": str(yr),
+                            "total_results": int(entity_year_counts.get(yr, 0)),
+                            "query_used": yr_q,
+                        }
+                    )
+            else:
+                try:
+                    resp = scopus_api_request(
+                        query=period_query,
+                        api_key=api_key,
+                        inst_token=inst_token,
+                        view="STANDARD",
+                        count=1,
+                        start=0,
+                    )
+                    sr = resp.get("search-results", {})
+                    total_res = int(sr.get("opensearch:totalResults", 0) or 0)
+                    log_line = f"✓ {label_tag} ({entity['name']}): {total_res} publicaciones"
+                except Exception as exc:
+                    total_res = 0
+                    log_line = f"✗ {label_tag}: Error ({str(exc)[:120]})"
+
+                if len(years_list) == 1:
+                    yearly_results.append(
+                        {
+                            "entity_uid": entity.get("entity_uid", ""),
+                            "ror_id": entity.get("ror_id", ""),
+                            "afid": entity.get("afid", ""),
+                            "acronym": entity.get("acronym", ""),
+                            "institution_name": entity.get("name", ""),
+                            "category": entity.get("category", "University"),
+                            "inst_type": entity.get("inst_type", "Public"),
+                            "city": entity.get("city", ""),
+                            "year": int(years_list[0]),
+                            "month": 0,
+                            "period_key": str(years_list[0]),
+                            "total_results": total_res,
+                            "query_used": period_query,
+                        }
+                    )
 
             results.append(
                 {
@@ -1110,7 +1689,7 @@ def start_comparison_job(payload: dict) -> str:
                     "inst_type": entity.get("inst_type", "Public"),
                     "city": entity.get("city", ""),
                     "total_results": total_res,
-                    "query_used": query,
+                    "query_used": period_query,
                 }
             )
             with JOBS_LOCK:
@@ -1125,18 +1704,24 @@ def start_comparison_job(payload: dict) -> str:
         cur.execute(
             """
             INSERT INTO comparison_runs
-            (title, subtitle, year, subj_area, open_access_only, category_filter, reference_line, source, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (title, subtitle, year, subj_area, open_access_only, category_filter, reference_line,
+             source, is_multi_year, years_json, granularity, months_json, periods_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title,
                 subtitle,
-                year,
+                year_label,
                 subj_area,
                 1 if open_access_only else 0,
                 category_filter,
                 reference_line,
                 "scopus_live_api (AF-ID / ROR)",
+                1 if is_time_series else 0,
+                json.dumps(years_list),
+                granularity,
+                json.dumps(months_list) if enable_months else "",
+                json.dumps(period_keys if is_time_series else []),
                 now_str,
             ),
         )
@@ -1163,6 +1748,31 @@ def start_comparison_job(payload: dict) -> str:
                     item["query_used"],
                 ),
             )
+        for y_item in yearly_results:
+            cur.execute(
+                """
+                INSERT INTO comparison_yearly_items
+                (run_id, entity_uid, ror_id, afid, acronym, institution_name,
+                 category, inst_type, city, year, month, period_key, total_results, query_used)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    y_item["entity_uid"],
+                    y_item["ror_id"],
+                    y_item["afid"],
+                    y_item["acronym"],
+                    y_item["institution_name"],
+                    y_item["category"],
+                    y_item["inst_type"],
+                    y_item["city"],
+                    y_item["year"],
+                    y_item.get("month", 0),
+                    y_item.get("period_key") or str(y_item["year"]),
+                    y_item["total_results"],
+                    y_item["query_used"],
+                ),
+            )
         conn.commit()
         conn.close()
 
@@ -1170,11 +1780,231 @@ def start_comparison_job(payload: dict) -> str:
             JOBS[job_id]["percent"] = 100
             JOBS[job_id]["status"] = "completed"
             JOBS[job_id]["result_run_id"] = run_id
-            JOBS[job_id]["message"] = f"Completado: {len(results)} entidades procesadas."
+            JOBS[job_id]["message"] = (
+                f"Completado: {len(results)} entidades × {len(period_keys)} periodos procesados."
+                if is_time_series
+                else f"Completado: {len(results)} entidades procesadas."
+            )
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
     return job_id
+
+
+def combine_comparison_runs(run_ids: list[int], title: str = "", subtitle: str = "") -> dict:
+    """
+    Merge two or more saved single-year or multi-year comparison runs by canonical
+    entity identifier (`entity_uid`) into a unified multi-year timeline comparison run.
+    """
+    clean_ids = [int(x) for x in run_ids if str(x).isdigit()]
+    if len(clean_ids) < 2:
+        raise ValueError("Selecciona al menos 2 evaluaciones guardadas para construir una línea de tiempo.")
+
+    conn = get_connection()
+    try:
+        placeholders = ",".join("?" for _ in clean_ids)
+        runs = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM comparison_runs WHERE id IN ({placeholders}) ORDER BY id ASC",
+                tuple(clean_ids),
+            ).fetchall()
+        ]
+        if len(runs) < 2:
+            raise ValueError("No se encontraron suficientes evaluaciones válidas para combinar.")
+
+        entities_meta: dict[str, dict] = {}
+        period_matrix: dict[str, dict[str, tuple[int, int, int, str]]] = {}
+        all_periods_meta: dict[str, tuple[int, int]] = {}
+        all_years_set: set[int] = set()
+        subj_areas_set: set[str] = set()
+        all_monthly = all((r.get("granularity") == "month") for r in runs)
+
+        for r in runs:
+            rid = r["id"]
+            subj_areas_set.add(r.get("subj_area") or "ALL")
+            y_rows = [
+                dict(yr)
+                for yr in conn.execute(
+                    "SELECT * FROM comparison_yearly_items WHERE run_id = ?",
+                    (rid,),
+                ).fetchall()
+            ]
+            if y_rows:
+                for yr_rec in y_rows:
+                    uid = yr_rec.get("entity_uid") or ""
+                    if not uid:
+                        found = find_institution(conn, yr_rec.get("institution_name", ""))
+                        uid = found["entity_uid"] if found else f"name:{normalize_text(yr_rec.get('institution_name', ''))}"
+                    yr_int = int(yr_rec["year"])
+                    m_int = int(yr_rec.get("month") or 0) if all_monthly else 0
+                    pkey = f"{yr_int:04d}-{m_int:02d}" if (all_monthly and m_int > 0) else str(yr_int)
+                    all_years_set.add(yr_int)
+                    all_periods_meta[pkey] = (yr_int, m_int)
+                    entities_meta[uid] = {
+                        "entity_uid": uid,
+                        "ror_id": yr_rec.get("ror_id", ""),
+                        "afid": yr_rec.get("afid", ""),
+                        "acronym": yr_rec.get("acronym", ""),
+                        "institution_name": yr_rec.get("institution_name", ""),
+                        "category": yr_rec.get("category", "University"),
+                        "inst_type": yr_rec.get("inst_type", "Public"),
+                        "city": yr_rec.get("city", ""),
+                    }
+                    prev_cnt = period_matrix.get(uid, {}).get(pkey, (yr_int, m_int, 0, ""))[2]
+                    add_cnt = int(yr_rec.get("total_results", 0) or 0)
+                    # When collapsing a monthly run into an annual merge, sum months of the same year; otherwise overwrite same period
+                    new_cnt = (prev_cnt + add_cnt) if (not all_monthly and int(yr_rec.get("month") or 0) > 0) else add_cnt
+                    period_matrix.setdefault(uid, {})[pkey] = (
+                        yr_int,
+                        m_int,
+                        new_cnt,
+                        yr_rec.get("query_used", ""),
+                    )
+            else:
+                parsed_yrs = parse_years_spec(r.get("year", ""))
+                if len(parsed_yrs) != 1:
+                    continue
+                yr_int = parsed_yrs[0]
+                pkey = str(yr_int)
+                all_monthly = False
+                all_years_set.add(yr_int)
+                all_periods_meta[pkey] = (yr_int, 0)
+                c_items = [
+                    dict(ci)
+                    for ci in conn.execute(
+                        "SELECT * FROM comparison_items WHERE run_id = ?",
+                        (rid,),
+                    ).fetchall()
+                ]
+                for ci in c_items:
+                    uid = ci.get("entity_uid") or ""
+                    if not uid:
+                        found = find_institution(conn, ci.get("institution_name", ""))
+                        uid = found["entity_uid"] if found else f"name:{normalize_text(ci.get('institution_name', ''))}"
+                    entities_meta[uid] = {
+                        "entity_uid": uid,
+                        "ror_id": ci.get("ror_id", ""),
+                        "afid": ci.get("afid", ""),
+                        "acronym": ci.get("acronym", ""),
+                        "institution_name": ci.get("institution_name", ""),
+                        "category": ci.get("category", "University"),
+                        "inst_type": ci.get("inst_type", "Public"),
+                        "city": ci.get("city", ""),
+                    }
+                    period_matrix.setdefault(uid, {})[pkey] = (
+                        yr_int,
+                        0,
+                        int(ci.get("total_results", 0) or 0),
+                        ci.get("query_used", ""),
+                    )
+
+        sorted_periods = sorted(all_periods_meta.keys())
+        sorted_years = sorted(all_years_set)
+        if len(sorted_periods) < 2:
+            raise ValueError(
+                "Las evaluaciones seleccionadas corresponden al mismo periodo. Selecciona evaluaciones de al menos 2 periodos distintos."
+            )
+
+        gran = "month" if all_monthly else "year"
+        year_label = format_years_label(sorted_years)
+        if all_monthly:
+            distinct_months = sorted({all_periods_meta[p][1] for p in sorted_periods if all_periods_meta[p][1] > 0})
+            year_label = f"{year_label} ({format_months_label_es(distinct_months)})"
+        subj_label = next(iter(subj_areas_set)) if len(subj_areas_set) == 1 else "MIX"
+        final_title = title.strip() or f"Línea de Tiempo Combinada ({year_label} — {subj_label})"
+        final_subtitle = (
+            subtitle.strip()
+            or f"Serie temporal fusionada por identificador AF-ID / ROR ({len(sorted_periods)} periodos: {year_label})"
+        )
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO comparison_runs
+            (title, subtitle, year, subj_area, open_access_only, category_filter, reference_line,
+             source, is_multi_year, years_json, granularity, periods_json, created_at)
+            VALUES (?, ?, ?, ?, 0, 'Combined', 0, ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                final_title,
+                final_subtitle,
+                year_label,
+                subj_label,
+                "combined_runs (AF-ID / ROR)",
+                json.dumps(sorted_years),
+                gran,
+                json.dumps(sorted_periods),
+                now_str,
+            ),
+        )
+        new_run_id = cur.lastrowid
+
+        for uid, meta in entities_meta.items():
+            ent_p = period_matrix.get(uid, {})
+            period_sum = sum(ent_p.get(p, (0, 0, 0, ""))[2] for p in sorted_periods)
+            sample_q = next((ent_p[p][3] for p in sorted_periods if p in ent_p and ent_p[p][3]), "")
+            cur.execute(
+                """
+                INSERT INTO comparison_items
+                (run_id, entity_uid, ror_id, afid, acronym, institution_name,
+                 category, inst_type, city, total_results, query_used)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_run_id,
+                    meta["entity_uid"],
+                    meta["ror_id"],
+                    meta["afid"],
+                    meta["acronym"],
+                    meta["institution_name"],
+                    meta["category"],
+                    meta["inst_type"],
+                    meta["city"],
+                    period_sum,
+                    sample_q,
+                ),
+            )
+            for p in sorted_periods:
+                yr_v, m_v = all_periods_meta[p]
+                cnt_val = ent_p.get(p, (yr_v, m_v, 0, ""))[2]
+                q_val = ent_p.get(p, (yr_v, m_v, 0, ""))[3]
+                cur.execute(
+                    """
+                    INSERT INTO comparison_yearly_items
+                    (run_id, entity_uid, ror_id, afid, acronym, institution_name,
+                     category, inst_type, city, year, month, period_key, total_results, query_used)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_run_id,
+                        meta["entity_uid"],
+                        meta["ror_id"],
+                        meta["afid"],
+                        meta["acronym"],
+                        meta["institution_name"],
+                        meta["category"],
+                        meta["inst_type"],
+                        meta["city"],
+                        yr_v,
+                        m_v,
+                        p,
+                        cnt_val,
+                        q_val,
+                    ),
+                )
+
+        conn.commit()
+        return {
+            "run_id": new_run_id,
+            "years": sorted_years,
+            "periods": sorted_periods,
+            "granularity": gran,
+            "entity_count": len(entities_meta),
+        }
+    finally:
+        conn.close()
 
 
 def start_harvest_job(payload: dict) -> str:

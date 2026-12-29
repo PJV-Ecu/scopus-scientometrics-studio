@@ -13,6 +13,7 @@ const STATE = {
   activeDataset: null,    // { dataset, publications }
   activeWordcloud: [],    // [{ text, value }]
   selectedInstSet: new Set(),
+  selectedMonthSet: new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
   activeJobId: null,
   jobPollTimer: null,
 };
@@ -210,6 +211,138 @@ function formatChartEntityLabel(item, mode = "name_acr") {
   return name || acr || idText;
 }
 
+function formatCompactTimelineLabel(item, mode = "name_acr") {
+  if (!item) return "";
+  const acr = String(item.acronym || "").trim();
+  const idText = formatPrimaryIdText(item);
+  const name = String(item.institution_name || item.name || "").trim();
+  if (mode === "id_only") return idText || acr || name;
+  if (mode === "acr_id") return acr && idText ? `${acr} (${idText})` : (acr || idText || name);
+  if (mode === "name") return name.length > 28 ? name.slice(0, 26) + "…" : (name || acr);
+  if (acr) return acr;
+  return name.length > 24 ? name.slice(0, 22) + "…" : (name || idText);
+}
+
+function parseYearsSpecJs(rawStr, maxYears = 40) {
+  if (!rawStr) return [];
+  const norm = String(rawStr)
+    .trim()
+    .replace(/\s*([-–—]|\.\.)\s*/g, "-");
+  if (!norm || norm.toUpperCase() === "ALL") return [];
+  const tokens = norm.split(/[,;\s]+/).filter(Boolean);
+  const set = new Set();
+  for (const tok of tokens) {
+    const m = tok.match(/^(\d{4})-(\d{4})$/);
+    if (m) {
+      const y1 = parseInt(m[1], 10);
+      const y2 = parseInt(m[2], 10);
+      const lo = Math.min(y1, y2);
+      const hi = Math.max(y1, y2);
+      if (lo >= 1900 && hi <= 2100) {
+        for (let y = lo; y <= Math.min(hi, lo + maxYears - 1); y++) {
+          set.add(y);
+        }
+      }
+    } else if (/^\d{4}$/.test(tok)) {
+      const y = parseInt(tok, 10);
+      if (y >= 1900 && y <= 2100) set.add(y);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b).slice(0, maxYears);
+}
+
+function formatYearsLabelJs(years) {
+  const clean = Array.from(new Set(years.map(Number).filter((y) => y >= 1900 && y <= 2100))).sort(
+    (a, b) => a - b
+  );
+  if (clean.length === 0) return "";
+  if (clean.length === 1) return String(clean[0]);
+  const ranges = [];
+  let start = clean[0];
+  let prev = clean[0];
+  for (let i = 1; i < clean.length; i++) {
+    const y = clean[i];
+    if (y === prev + 1) {
+      prev = y;
+    } else {
+      ranges.push(prev > start ? `${start}-${prev}` : String(start));
+      start = prev = y;
+    }
+  }
+  ranges.push(prev > start ? `${start}-${prev}` : String(start));
+  return ranges.join(", ");
+}
+
+const MONTH_ABBR_ES_JS = [
+  "", "Ene", "Feb", "Mar", "Abr", "May", "Jun",
+  "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"
+];
+
+function parseMonthsPresetJs(spec) {
+  const m = String(spec || "1-12").match(/^(\d{1,2})-(\d{1,2})$/);
+  if (!m) return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+  const lo = Math.max(1, parseInt(m[1], 10));
+  const hi = Math.min(12, parseInt(m[2], 10));
+  const out = [];
+  for (let k = lo; k <= hi; k++) out.push(k);
+  return out;
+}
+
+function formatMonthsLabelEsJs(monthsArr) {
+  const clean = Array.from(new Set(monthsArr.map(Number).filter((m) => m >= 1 && m <= 12))).sort(
+    (a, b) => a - b
+  );
+  if (!clean.length) return "";
+  if (clean.length === 1) return MONTH_ABBR_ES_JS[clean[0]];
+  const ranges = [];
+  let start = clean[0];
+  let prev = clean[0];
+  for (let i = 1; i < clean.length; i++) {
+    const m = clean[i];
+    if (m === prev + 1) {
+      prev = m;
+    } else {
+      ranges.push(
+        prev > start ? `${MONTH_ABBR_ES_JS[start]}–${MONTH_ABBR_ES_JS[prev]}` : MONTH_ABBR_ES_JS[start]
+      );
+      start = prev = m;
+    }
+  }
+  ranges.push(
+    prev > start ? `${MONTH_ABBR_ES_JS[start]}–${MONTH_ABBR_ES_JS[prev]}` : MONTH_ABBR_ES_JS[start]
+  );
+  return ranges.join(", ");
+}
+
+function formatPeriodDisplayJs(pKey, compact = false) {
+  const s = String(pKey || "").trim();
+  const m = s.match(/^(\d{4})-(\d{2})$/);
+  if (!m) return s;
+  const yr = m[1];
+  const mm = parseInt(m[2], 10);
+  const mName = MONTH_ABBR_ES_JS[mm] || m[2];
+  return compact ? `${mName} ${yr.slice(2)}` : `${mName} ${yr}`;
+}
+
+function getActivePeriods() {
+  if (!STATE.activeComparison) return [];
+  if (Array.isArray(STATE.activeComparison.periods) && STATE.activeComparison.periods.length > 0) {
+    return STATE.activeComparison.periods.map(String);
+  }
+  return (STATE.activeComparison.years || []).map(String);
+}
+
+function getItemPeriodValue(item, pKey) {
+  if (!item) return 0;
+  if (item.period_counts && pKey in item.period_counts) {
+    return Number(item.period_counts[pKey] ?? 0);
+  }
+  if (item.yearly_counts && pKey in item.yearly_counts) {
+    return Number(item.yearly_counts[pKey] ?? 0);
+  }
+  return 0;
+}
+
 // ==================== INITIALIZATION ====================
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -245,10 +378,18 @@ async function loadBootstrapData() {
   STATE.comparisonRuns = data.comparison_runs || [];
   STATE.harvestDatasets = data.harvest_datasets || [];
 
+  if (data.app_version) {
+    const vBadge = document.getElementById("appVersionBadge");
+    if (vBadge) vBadge.textContent = `v${data.app_version.replace(/\.0$/, "")}`;
+  }
+
   updateApiStatusPill();
   populateSubjectAreaSelects();
+  renderYearSelectorChips();
+  renderMonthSelectorChips();
   populateInstitutionChecklists();
   populateComparisonRunsDropdown();
+  renderCombineRunsChecklist();
   populateHarvestDatasetsDropdown();
   populateSettingsTab();
 
@@ -285,13 +426,34 @@ function populateSubjectAreaSelects() {
 function populateComparisonRunsDropdown(selectId = null) {
   const sel = document.getElementById("selectComparisonRun");
   sel.innerHTML = STATE.comparisonRuns
-    .map(
-      (r) =>
-        `<option value="${r.id}">${escapeXml(r.title)} [${r.year} · ${r.subj_area} · ${r.institution_count} inst.]</option>`
-    )
+    .map((r) => {
+      const prefix = r.granularity === "month" ? "🗓️ " : r.is_multi_year ? "📈 " : "";
+      return `<option value="${r.id}">${prefix}${escapeXml(r.title)} [${escapeXml(r.year)} · ${escapeXml(r.subj_area)} · ${r.institution_count} ent.]</option>`;
+    })
     .join("");
   if (selectId) {
     sel.value = String(selectId);
+  }
+}
+
+function isActiveRunMultiYear() {
+  if (!STATE.activeComparison) return false;
+  const periods = getActivePeriods();
+  return Boolean(STATE.activeComparison.run?.is_multi_year) || periods.length > 1;
+}
+
+function syncChartControlVisibility() {
+  const chartType = document.getElementById("chartTypeSelect").value;
+  const isMulti = isActiveRunMultiYear();
+  const timelineRow = document.getElementById("timelineOptionsRow");
+  const sliceRow = document.getElementById("yearSliceRow");
+
+  if (timelineRow) {
+    timelineRow.classList.toggle("hidden", chartType !== "timeline");
+  }
+  const isRankingChart = ["lollipop", "hbar", "vbar", "radial", "city_summary"].includes(chartType);
+  if (sliceRow) {
+    sliceRow.classList.toggle("hidden", !(isMulti && isRankingChart));
   }
 }
 
@@ -302,6 +464,10 @@ async function loadComparisonRun(runId) {
   STATE.activeComparison = data;
 
   const { run, items } = data;
+  const periods = getActivePeriods();
+  const isMonthly = data.granularity === "month" || run.granularity === "month";
+  const isMulti = Boolean(run.is_multi_year) || periods.length > 1;
+
   document.getElementById("selectComparisonRun").value = String(run.id);
   document.getElementById("chartTitleInput").value = run.title || "";
   document.getElementById("chartSubtitleInput").value = run.subtitle || "";
@@ -313,38 +479,94 @@ async function loadComparisonRun(runId) {
   citySel.innerHTML = `<option value="ALL">Todas (${cities.length})</option>` +
     cities.map((c) => `<option value="${escapeXml(c)}">${escapeXml(c)}</option>`).join("");
 
-  // Smart default aspect ratio & theme based on run size
-  if (items.length > 25) {
-    document.getElementById("chartAspectSelect").value = "tall";
-    document.getElementById("chartYLabelInput").value = "Universidades e Institutos de Educación Superior";
-  } else {
-    document.getElementById("chartAspectSelect").value = "golden";
-    document.getElementById("chartYLabelInput").value = "Institutos públicos de investigación / Universidades";
+  // Populate temporal slice selector for multi-period datasets
+  const sliceSel = document.getElementById("chartYearSliceSelect");
+  if (sliceSel) {
+    sliceSel.innerHTML =
+      `<option value="TOTAL">Total acumulado (${escapeXml(run.year)})</option>` +
+      periods
+        .map((p) => {
+          const disp = isMonthly ? formatPeriodDisplayJs(p, false) : `Año ${p}`;
+          return `<option value="${escapeXml(p)}">${escapeXml(disp)}</option>`;
+        })
+        .join("");
+    sliceSel.value = "TOTAL";
   }
-  document.getElementById("chartXLabelInput").value = `Número de publicaciones Scopus (${run.year})`;
+
+  const chartTypeSel = document.getElementById("chartTypeSelect");
+  if (isMulti) {
+    chartTypeSel.value = "timeline";
+    document.getElementById("chartAspectSelect").value = "wide";
+    document.getElementById("chartTopN").value = items.length > 12 ? "10" : "999";
+    document.getElementById("chartXLabelInput").value = isMonthly
+      ? `Mes de publicación Scopus (${run.year})`
+      : `Año de publicación Scopus (${run.year})`;
+    document.getElementById("chartYLabelInput").value = "Número de publicaciones Scopus";
+  } else {
+    if (["timeline", "heatmap", "yearly_bars"].includes(chartTypeSel.value)) {
+      chartTypeSel.value = "lollipop";
+    }
+    document.getElementById("chartTopN").value = "999";
+    if (items.length > 25) {
+      document.getElementById("chartAspectSelect").value = "tall";
+      document.getElementById("chartYLabelInput").value = "Universidades e Institutos de Educación Superior";
+    } else {
+      document.getElementById("chartAspectSelect").value = "golden";
+      document.getElementById("chartYLabelInput").value = "Institutos públicos de investigación / Universidades";
+    }
+    document.getElementById("chartXLabelInput").value = `Número de publicaciones Scopus (${run.year})`;
+  }
 
   // Update export links
   document.getElementById("btnExportCompCsv").href = `/api/export/comparison/${run.id}?format=csv`;
   document.getElementById("btnExportCompXlsx").href = `/api/export/comparison/${run.id}?format=xlsx`;
+  const longBtn = document.getElementById("btnExportCompLongCsv");
+  if (longBtn) {
+    longBtn.href = `/api/export/comparison/${run.id}?format=csv&layout=long`;
+    longBtn.classList.toggle("hidden", !isMulti);
+  }
 
   const totalPubs = items.reduce((acc, it) => acc + (it.total_results || 0), 0);
+  const modeTag = isMulti
+    ? isMonthly
+      ? `<span class="timeline-tag">🗓️ Serie Mensual (${periods.length} meses)</span>`
+      : `<span class="timeline-tag">📈 Serie Temporal (${periods.length} años)</span>`
+    : "";
   document.getElementById("comparisonRunMeta").innerHTML = `
-    <div><strong>Año:</strong> ${escapeXml(run.year)} &nbsp;|&nbsp; <strong>Área:</strong> ${escapeXml(run.subj_area)}</div>
-    <div><strong>Instituciones:</strong> ${items.length} &nbsp;|&nbsp; <strong>Total Publicaciones:</strong> ${totalPubs.toLocaleString()}</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+      <span><strong>Periodo:</strong> ${escapeXml(run.year)} &nbsp;|&nbsp; <strong>Área:</strong> ${escapeXml(run.subj_area)}</span>
+      ${modeTag}
+    </div>
+    <div><strong>Entidades:</strong> ${items.length} &nbsp;|&nbsp; <strong>Total Publicaciones:</strong> ${totalPubs.toLocaleString()}</div>
     <div><strong>Fuente:</strong> ${escapeXml(run.source)}</div>
   `;
 
+  syncChartControlVisibility();
   renderComparisonStage();
 }
 
 function getFilteredComparisonItems() {
   if (!STATE.activeComparison) return [];
-  let items = [...STATE.activeComparison.items];
+  const chartType = document.getElementById("chartTypeSelect").value;
+  const isMulti = isActiveRunMultiYear();
+  const periodSlice = document.getElementById("chartYearSliceSelect")?.value || "TOTAL";
+  const isRankingChart = ["lollipop", "hbar", "vbar", "radial", "city_summary"].includes(chartType);
+
+  let items = STATE.activeComparison.items.map((orig) => {
+    if (isMulti && isRankingChart && periodSlice !== "TOTAL") {
+      return {
+        ...orig,
+        total_results: getItemPeriodValue(orig, periodSlice),
+      };
+    }
+    return { ...orig };
+  });
 
   const sector = document.getElementById("chartSectorFilter").value;
   const city = document.getElementById("chartCityFilter").value;
   const hideZero = document.getElementById("chartHideZero").checked;
   const topN = parseInt(document.getElementById("chartTopN").value || "999", 10);
+  const focusRaw = (document.getElementById("chartEntityFocusInput")?.value || "").trim();
 
   if (sector !== "ALL") {
     items = items.filter((i) => i.inst_type === sector);
@@ -352,15 +574,42 @@ function getFilteredComparisonItems() {
   if (city !== "ALL") {
     items = items.filter((i) => i.city === city);
   }
+  if (focusRaw) {
+    const focusTokens = focusRaw
+      .split(/[,;]+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    if (focusTokens.length > 0) {
+      items = items.filter((it) => {
+        const acr = (it.acronym || "").toLowerCase();
+        const ror = (it.ror_id || "").toLowerCase();
+        const afid = (it.afid || "").toLowerCase();
+        const uid = (it.entity_uid || "").toLowerCase();
+        const nm = (it.institution_name || "").toLowerCase();
+        return focusTokens.some(
+          (tok) =>
+            acr === tok ||
+            ror === tok ||
+            uid === tok ||
+            afid.includes(tok) ||
+            (tok.length >= 3 && nm.includes(tok))
+        );
+      });
+    }
+  }
   if (hideZero) {
     items = items.filter((i) => (i.total_results || 0) > 0);
   }
 
   items.sort((a, b) => (b.total_results || 0) - (a.total_results || 0));
+  if (focusRaw) {
+    return items;
+  }
   return items.slice(0, topN);
 }
 
 function renderComparisonStage() {
+  syncChartControlVisibility();
   const items = getFilteredComparisonItems();
   renderComparisonKpis(items);
   renderComparisonChartSvg(items);
@@ -380,12 +629,32 @@ function renderComparisonKpis(items) {
     ? formatChartEntityLabel(maxItem, labelMode === "name" ? "name" : "acr_id")
     : "";
 
+  const periods = getActivePeriods();
+  const isMonthly = STATE.activeComparison?.granularity === "month" || STATE.activeComparison?.run?.granularity === "month";
+  const isMulti = isActiveRunMultiYear();
+  let extraMultiKpi = "";
+  if (isMulti && periods.length >= 2) {
+    const pFirst = periods[0];
+    const pLast = periods[periods.length - 1];
+    const sumFirst = items.reduce((s, it) => s + getItemPeriodValue(it, pFirst), 0);
+    const sumLast = items.reduce((s, it) => s + getItemPeriodValue(it, pLast), 0);
+    const delta = sumLast - sumFirst;
+    const pctStr = sumFirst > 0 ? ` (${delta >= 0 ? "+" : ""}${((delta / sumFirst) * 100).toFixed(1)}%)` : "";
+    const dispF = formatPeriodDisplayJs(pFirst, true);
+    const dispL = formatPeriodDisplayJs(pLast, true);
+    extraMultiKpi = `<div class="kpi-chip">Variación ${escapeXml(dispF)}→${escapeXml(dispL)}: <strong>${delta >= 0 ? "+" : ""}${delta.toLocaleString()}${pctStr}</strong></div>`;
+  }
+
+  const periodChipHtml = isMulti
+    ? `<div class="kpi-chip">${isMonthly ? "Meses" : "Años"}: <strong>${periods.length} (${escapeXml(formatPeriodDisplayJs(periods[0], true))}–${escapeXml(formatPeriodDisplayJs(periods[periods.length - 1], true))})</strong></div>`
+    : "";
+
   document.getElementById("comparisonKpiStrip").innerHTML = `
     <div class="kpi-chip">Entidades graficadas: <strong>${items.length}</strong></div>
+    ${periodChipHtml}
     <div class="kpi-chip">Suma publicaciones: <strong>${total.toLocaleString()}</strong></div>
-    <div class="kpi-chip">Promedio: <strong>${mean}</strong></div>
-    <div class="kpi-chip">Mediana: <strong>${median}</strong></div>
-    ${maxItem ? `<div class="kpi-chip">Líder: <strong>${escapeXml(leaderLabel)} (${maxItem.total_results})</strong></div>` : ""}
+    ${isMulti ? extraMultiKpi : `<div class="kpi-chip">Promedio: <strong>${mean}</strong></div><div class="kpi-chip">Mediana: <strong>${median}</strong></div>`}
+    ${maxItem ? `<div class="kpi-chip">Líder: <strong>${escapeXml(leaderLabel)} (${maxItem.total_results.toLocaleString()})</strong></div>` : ""}
   `;
 }
 
@@ -442,6 +711,62 @@ function renderComparisonChartSvg(items) {
   const xLabel = document.getElementById("chartXLabelInput").value;
   const yLabel = document.getElementById("chartYLabelInput").value;
   const refValue = computeActiveReferenceValue(items);
+  const periods = getActivePeriods();
+
+  if (["timeline", "heatmap", "yearly_bars"].includes(chartType)) {
+    if (periods.length < 2) {
+      container.innerHTML = `
+        <div class="empty-chart-cta">
+          <h3>📈 Este gráfico requiere una serie temporal (2 o más años o meses)</h3>
+          <p>La evaluación activa (<strong>${escapeXml(STATE.activeComparison?.run?.year || "")}</strong>) contiene un solo periodo. Puedes lanzar una nueva consulta multianual o atomizada por meses (ej. <code>2025</code> con meses <code>Ene–Dic</code>) o combinar evaluaciones guardadas.</p>
+          <div class="btn-row" style="justify-content:center;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnCtaNewMultiYear">+ Nueva Consulta Temporal (Años / Meses)</button>
+            <button type="button" class="btn btn-sm btn-outline" id="btnCtaCombineRuns">🔗 Combinar Evaluaciones Guardadas</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("btnCtaNewMultiYear")?.addEventListener("click", () => {
+        document.getElementById("newComparisonCard").classList.remove("hidden");
+        document.getElementById("compQueryYear").value = "2022-2026";
+        document.getElementById("compTimelineBreakdown").checked = true;
+        renderYearSelectorChips();
+        renderMonthSelectorChips();
+        updateQueryPreview();
+        document.getElementById("compQueryYear").focus();
+      });
+      document.getElementById("btnCtaCombineRuns")?.addEventListener("click", () => {
+        renderCombineRunsChecklist();
+        document.getElementById("combineRunsCard").classList.remove("hidden");
+      });
+      return;
+    }
+
+    if (chartType === "timeline") {
+      const timelineMetric = document.getElementById("timelineMetricSelect")?.value || "annual";
+      const timelineCurve = document.getElementById("timelineCurveSelect")?.value || "monotone";
+      container.innerHTML = buildTimelineChartSvg(items, periods, {
+        themeKey, theme, labelMode, fontFamily, showValues, paintedEffect, aspect,
+        title, subtitle, xLabel, yLabel, refValue, timelineMetric, timelineCurve
+      });
+      return;
+    }
+
+    if (chartType === "heatmap") {
+      container.innerHTML = buildTemporalHeatmapSvg(items, periods, {
+        themeKey, theme, labelMode, fontFamily, showValues, paintedEffect, aspect,
+        title, subtitle, xLabel, yLabel
+      });
+      return;
+    }
+
+    if (chartType === "yearly_bars") {
+      container.innerHTML = buildYearlyAggregateBarsSvg(items, periods, {
+        themeKey, theme, fontFamily, showValues, paintedEffect, aspect,
+        title, subtitle, xLabel, yLabel
+      });
+      return;
+    }
+  }
 
   if (chartType === "radial") {
     container.innerHTML = buildRadialChartSvg(items, {
@@ -624,10 +949,10 @@ function buildHorizontalChartSvg(items, opts) {
   // Legend if sector_split theme is active
   if (themeKey === "sector_split") {
     svg += `
-      <g transform="translate(${width - marginRight - 240}, 20)">
-        <circle cx="8" cy="8" r="5" fill="#0f766e"/><text x="18" y="12" fill="${theme.textColor}" font-size="12">Pública</text>
-        <circle cx="82" cy="8" r="5" fill="#2563eb"/><text x="92" y="12" fill="${theme.textColor}" font-size="12">Privada</text>
-        <circle cx="156" cy="8" r="5" fill="#d97706"/><text x="166" y="12" fill="${theme.textColor}" font-size="12">Instituto</text>
+      <g transform="translate(${width - marginRight - 225}, 5)">
+        <circle cx="8" cy="7" r="4.5" fill="#0f766e"/><text x="17" y="11" fill="${theme.textColor}" font-size="11.5">Pública</text>
+        <circle cx="78" cy="7" r="4.5" fill="#2563eb"/><text x="87" y="11" fill="${theme.textColor}" font-size="11.5">Privada</text>
+        <circle cx="148" cy="7" r="4.5" fill="#d97706"/><text x="157" y="11" fill="${theme.textColor}" font-size="11.5">Instituto</text>
       </g>
     `;
   }
@@ -635,6 +960,7 @@ function buildHorizontalChartSvg(items, opts) {
   svg += `</svg>`;
   return svg;
 }
+
 
 function buildVerticalBarSvg(items, opts) {
   const {
@@ -704,6 +1030,7 @@ function buildVerticalBarSvg(items, opts) {
   return svg;
 }
 
+
 function buildRadialChartSvg(items, opts) {
   const { themeKey, theme, labelMode = "name_acr", fontFamily, showValues, title, subtitle } = opts;
   const displayItems = items.slice(0, 30);
@@ -771,10 +1098,540 @@ function buildRadialChartSvg(items, opts) {
   return svg;
 }
 
+// ==================== V1.1 MULTI-YEAR TIMELINE, HEATMAP & EVOLUTION CHARTS ====================
+
+function buildMonotoneCubicPath(pts) {
+  if (!pts || pts.length === 0) return "";
+  if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  if (pts.length === 2) {
+    return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
+  }
+
+  const k = pts.length;
+  const dx = [];
+  const dy = [];
+  const delta = [];
+  for (let i = 0; i < k - 1; i++) {
+    const dxi = pts[i + 1].x - pts[i].x || 1;
+    const dyi = pts[i + 1].y - pts[i].y;
+    dx.push(dxi);
+    dy.push(dyi);
+    delta.push(dyi / dxi);
+  }
+
+  const m = new Array(k).fill(0);
+  m[0] = delta[0];
+  m[k - 1] = delta[k - 2];
+  for (let i = 1; i < k - 1; i++) {
+    if (delta[i - 1] * delta[i] <= 0) {
+      m[i] = 0;
+    } else {
+      m[i] = (delta[i - 1] + delta[i]) / 2;
+    }
+  }
+
+  for (let i = 0; i < k - 1; i++) {
+    if (delta[i] === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+    } else {
+      const alpha = m[i] / delta[i];
+      const beta = m[i + 1] / delta[i];
+      const hyp = Math.hypot(alpha, beta);
+      if (hyp > 3) {
+        const tau = 3 / hyp;
+        m[i] = tau * alpha * delta[i];
+        m[i + 1] = tau * beta * delta[i];
+      }
+    }
+  }
+
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < k - 1; i++) {
+    const c1x = pts[i].x + dx[i] / 3;
+    const c1y = pts[i].y + (m[i] * dx[i]) / 3;
+    const c2x = pts[i + 1].x - dx[i] / 3;
+    const c2y = pts[i + 1].y - (m[i + 1] * dx[i]) / 3;
+    d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${pts[i + 1].x.toFixed(1)} ${pts[i + 1].y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function relaxVerticalPositions(entries, minY, maxY, minGap = 16) {
+  const sorted = [...entries].sort((a, b) => a.yTarget - b.yTarget);
+  sorted.forEach((e) => {
+    e.yPlaced = Math.max(minY, Math.min(maxY, e.yTarget));
+  });
+  for (let iter = 0; iter < 50; iter++) {
+    let moved = false;
+    for (let i = 1; i < sorted.length; i++) {
+      const overlap = sorted[i - 1].yPlaced + minGap - sorted[i].yPlaced;
+      if (overlap > 0.1) {
+        sorted[i - 1].yPlaced -= overlap * 0.5;
+        sorted[i].yPlaced += overlap * 0.5;
+        moved = true;
+      }
+    }
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].yPlaced < minY) sorted[i].yPlaced = minY;
+      if (sorted[i].yPlaced > maxY) sorted[i].yPlaced = maxY;
+    }
+    if (!moved) break;
+  }
+  return sorted;
+}
+
+function buildTimelineChartSvg(items, periods, opts) {
+  const {
+    themeKey, theme, labelMode = "name_acr", fontFamily, showValues, paintedEffect, aspect,
+    title, subtitle, xLabel, yLabel, refValue, timelineMetric = "annual", timelineCurve = "monotone"
+  } = opts;
+
+  const periodKeys = periods.map(String);
+  const isMonthlySeries = periodKeys.some((p) => p.includes("-"));
+  const periodGroupTotals = {};
+  for (const pk of periodKeys) {
+    periodGroupTotals[pk] = items.reduce((s, it) => s + getItemPeriodValue(it, pk), 0);
+  }
+
+  // Build transformed series per entity
+  const seriesList = items.map((item, idx) => {
+    let running = 0;
+    const rawVals = periodKeys.map((pk) => getItemPeriodValue(item, pk));
+    const firstNonZero = rawVals.find((v) => v > 0) || 1;
+    const values = periodKeys.map((pk, pIdx) => {
+      const raw = rawVals[pIdx];
+      running += raw;
+      if (timelineMetric === "cumulative") return running;
+      if (timelineMetric === "share") {
+        const denom = periodGroupTotals[pk] || 1;
+        return Number(((raw / denom) * 100).toFixed(1));
+      }
+      if (timelineMetric === "index100") {
+        return Number(((raw / firstNonZero) * 100).toFixed(1));
+      }
+      return raw;
+    });
+    return {
+      item,
+      idx,
+      color: getItemColor(item, idx, themeKey, theme),
+      label: formatCompactTimelineLabel(item, labelMode),
+      values,
+      rawVals,
+    };
+  });
+
+  const rotateXTicks = periodKeys.length > 10 && isMonthlySeries;
+  const width = periodKeys.length > 24 ? 1220 : 1140;
+  const baseHeight = aspect === "wide" ? 640 : aspect === "square" ? 940 : aspect === "tall" ? 840 : 700;
+  const marginTop = subtitle ? 82 : 62;
+  const marginBottom = rotateXTicks ? 96 : 76;
+  const marginLeft = 88;
+  const marginRight = 250;
+  const height = Math.max(baseHeight, marginTop + marginBottom + Math.min(seriesList.length, 32) * 18);
+
+  const plotW = width - marginLeft - marginRight;
+  const plotH = height - marginTop - marginBottom;
+
+  const allVals = seriesList.flatMap((s) => s.values);
+  const maxSeriesVal = Math.max(...allVals, timelineMetric === "annual" ? (refValue || 0) : 0, 5);
+  const yMax = maxSeriesVal * 1.1;
+
+  const xPad = Math.min(34, plotW * 0.04);
+  const innerW = Math.max(100, plotW - xPad * 2);
+  const xScale = (pIdx) =>
+    marginLeft + xPad + (periodKeys.length > 1 ? (pIdx / (periodKeys.length - 1)) * innerW : innerW / 2);
+  const yScale = (v) => marginTop + plotH - (v / (yMax || 1)) * plotH;
+
+  // Nice Y ticks
+  const tickCount = 5;
+  const rawStep = maxSeriesVal / tickCount;
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep || 1)));
+  const residual = rawStep / mag;
+  const niceStep = residual > 5 ? 10 * mag : residual > 2 ? 5 * mag : residual > 1 ? 2 * mag : mag;
+  const yTicks = [];
+  for (let t = 0; t <= yMax + niceStep * 0.01; t += niceStep) {
+    if (t <= yMax * 1.02) yTicks.push(Number(t.toFixed(1)));
+  }
+
+  const filterAttr = paintedEffect ? `filter="url(#pomologicalPaint)"` : "";
+  const unitSuffix = timelineMetric === "share" ? "%" : "";
+
+  let svg = `<svg id="mainRenderedSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="font-family: ${escapeXml(fontFamily)};">`;
+  svg += buildSvgFilterDefs(paintedEffect, theme.outerBg);
+  svg += `<rect x="0" y="0" width="${width}" height="${height}" fill="${theme.outerBg}"/>`;
+  svg += `<rect x="${marginLeft}" y="${marginTop}" width="${plotW}" height="${plotH}" fill="${theme.panelBg}" rx="4"/>`;
+
+  // Horizontal Y gridlines & labels
+  for (const yt of yTicks) {
+    const yPos = yScale(yt).toFixed(1);
+    svg += `<line x1="${marginLeft}" y1="${yPos}" x2="${marginLeft + plotW}" y2="${yPos}" stroke="${theme.gridColor}" stroke-width="1.2"/>`;
+    svg += `<text x="${marginLeft - 10}" y="${(parseFloat(yPos) + 4).toFixed(1)}" text-anchor="end" fill="${theme.mutedColor}" font-size="12">${yt.toLocaleString()}${unitSuffix}</text>`;
+  }
+
+  // Vertical Period gridlines & X-axis Period ticks (with January year-boundary emphasis on multi-year monthly plots)
+  const xLabelStride = periodKeys.length > 24 ? Math.ceil(periodKeys.length / 18) : 1;
+  periodKeys.forEach((pk, pIdx) => {
+    const xPos = xScale(pIdx).toFixed(1);
+    const isJanBoundary = isMonthlySeries && pIdx > 0 && pk.endsWith("-01");
+    const gridW = isJanBoundary ? "1.6" : "1";
+    const gridDash = isJanBoundary ? "none" : "3,4";
+    svg += `<line x1="${xPos}" y1="${marginTop}" x2="${xPos}" y2="${marginTop + plotH}" stroke="${theme.gridColor}" stroke-width="${gridW}" stroke-dasharray="${gridDash}"/>`;
+    if (pIdx % xLabelStride === 0 || pIdx === periodKeys.length - 1 || isJanBoundary) {
+      const disp = formatPeriodDisplayJs(pk, periodKeys.length > 12);
+      svg += `<line x1="${xPos}" y1="${marginTop + plotH}" x2="${xPos}" y2="${marginTop + plotH + 6}" stroke="${theme.mutedColor}" stroke-width="1.2"/>`;
+      if (rotateXTicks) {
+        svg += `<text transform="translate(${xPos}, ${marginTop + plotH + 13}) rotate(-38)" text-anchor="end" fill="${theme.textColor}" font-size="11.2" font-weight="600">${escapeXml(disp)}</text>`;
+      } else {
+        svg += `<text x="${xPos}" y="${marginTop + plotH + 23}" text-anchor="middle" fill="${theme.textColor}" font-size="12" font-weight="600">${escapeXml(disp)}</text>`;
+      }
+    }
+  });
+
+  // Optional horizontal reference threshold line (for raw period counts)
+  if (timelineMetric === "annual" && refValue !== null && refValue > 0 && refValue <= yMax) {
+    const ry = yScale(refValue).toFixed(1);
+    svg += `<line x1="${marginLeft}" y1="${ry}" x2="${marginLeft + plotW}" y2="${ry}" stroke="${theme.vlineColor}" stroke-width="1.5" stroke-dasharray="6,6"/>`;
+    svg += `<text x="${marginLeft + 8}" y="${(parseFloat(ry) - 6).toFixed(1)}" fill="${theme.vlineColor}" font-size="11.5" font-weight="700">Ref: ${refValue.toLocaleString()}</text>`;
+  }
+
+  svg += `<g ${filterAttr}>`;
+
+  const strokeWidth = seriesList.length > 20 ? 2.0 : seriesList.length > 10 ? 2.5 : 3.1;
+  const dotRadius = periodKeys.length > 24 ? 3.2 : seriesList.length > 20 ? 3.5 : seriesList.length > 10 ? 4.3 : 5.0;
+  const dashPatterns = ["", "7,4", "3,3"];
+
+  // Draw back-to-front so rank #1 is rendered crispest on top
+  const endLabelCandidates = [];
+  for (let sIdx = seriesList.length - 1; sIdx >= 0; sIdx--) {
+    const s = seriesList[sIdx];
+    const pts = s.values.map((v, pIdx) => ({
+      x: xScale(pIdx),
+      y: yScale(v),
+      val: v,
+      raw: s.rawVals[pIdx],
+      pk: periodKeys[pIdx],
+    }));
+
+    const pathD =
+      timelineCurve === "linear"
+        ? pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ")
+        : buildMonotoneCubicPath(pts);
+    const dash = themeKey === "sector_split" && s.item.category === "Research Institute"
+      ? `stroke-dasharray="6,3"`
+      : seriesList.length > 10 && s.idx >= 8
+      ? `stroke-dasharray="${dashPatterns[s.idx % dashPatterns.length]}"`
+      : "";
+
+    svg += `<path d="${pathD}" fill="none" stroke="${s.color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" ${dash}/>`;
+
+    const showPointLabels =
+      showValues &&
+      ((seriesList.length <= 6 && periodKeys.length <= 14) || periodKeys.length <= 8);
+
+    pts.forEach((p, pIdx) => {
+      const dispPeriod = formatPeriodDisplayJs(p.pk, false);
+      const tip = `${s.item.acronym || s.item.institution_name} (${formatPrimaryIdText(s.item)}) · ${dispPeriod}: ${p.val.toLocaleString()}${unitSuffix}`;
+      svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${dotRadius}" fill="${s.color}" stroke="${theme.panelBg}" stroke-width="1.4"><title>${escapeXml(tip)}</title></circle>`;
+      if (showPointLabels || (showValues && (pIdx === 0 || pIdx === periodKeys.length - 1) && seriesList.length <= 10)) {
+        svg += `<text x="${p.x.toFixed(1)}" y="${(p.y - dotRadius - 5).toFixed(1)}" text-anchor="middle" fill="${s.color}" font-size="10.2" font-weight="700">${p.val.toLocaleString()}${unitSuffix}</text>`;
+      }
+    });
+
+    const lastPt = pts[pts.length - 1];
+    endLabelCandidates.push({
+      series: s,
+      xEnd: lastPt.x,
+      yTarget: lastPt.y,
+      lastVal: lastPt.val,
+    });
+  }
+
+  svg += `</g>`;
+
+  // Direct collision-free end-of-line entity labels on right margin (max 28 labels for readability)
+  const maxDirectLabels = 28;
+  const visibleEndLabels = [...endLabelCandidates]
+    .sort((a, b) => a.series.idx - b.series.idx)
+    .slice(0, maxDirectLabels);
+  const relaxed = relaxVerticalPositions(
+    visibleEndLabels,
+    marginTop + 10,
+    marginTop + plotH - 6,
+    seriesList.length > 18 ? 14 : 17
+  );
+
+  const labelStartX = marginLeft + plotW + 12;
+  relaxed.forEach((el) => {
+    const s = el.series;
+    const valTag = `${el.lastVal.toLocaleString()}${unitSuffix}`;
+    const txt = `${s.label} (${valTag})`;
+    const shortTxt = txt.length > 32 ? txt.slice(0, 30) + "…" : txt;
+    svg += `<polyline points="${(el.xEnd + 5).toFixed(1)},${el.yTarget.toFixed(1)} ${(marginLeft + plotW + 3).toFixed(1)},${el.yPlaced.toFixed(1)} ${(labelStartX - 3).toFixed(1)},${el.yPlaced.toFixed(1)}" fill="none" stroke="${s.color}" stroke-width="1" opacity="0.65"/>`;
+    svg += `<circle cx="${(labelStartX + 3).toFixed(1)}" cy="${(el.yPlaced - 3.5).toFixed(1)}" r="3.8" fill="${s.color}"/>`;
+    svg += `<text x="${(labelStartX + 11).toFixed(1)}" y="${el.yPlaced.toFixed(1)}" fill="${theme.textColor}" font-size="11.5" font-weight="600">${escapeXml(shortTxt)}</text>`;
+  });
+
+  // Titles & Axis Labels
+  svg += `<text x="${marginLeft}" y="32" fill="${theme.textColor}" font-size="20" font-weight="700">${escapeXml(title)}</text>`;
+  if (subtitle) {
+    svg += `<text x="${marginLeft}" y="53" fill="${theme.mutedColor}" font-size="13.5">${escapeXml(subtitle)}</text>`;
+  }
+
+  const effectiveYLabel =
+    timelineMetric === "cumulative"
+      ? `${yLabel} (Acumulado)`
+      : timelineMetric === "share"
+      ? "Participación del grupo (%)"
+      : timelineMetric === "index100"
+      ? "Índice de crecimiento (Base = 100)"
+      : yLabel;
+
+  svg += `<text x="${(marginLeft + plotW / 2).toFixed(1)}" y="${height - 16}" text-anchor="middle" fill="${theme.textColor}" font-size="14" font-weight="600">${escapeXml(xLabel)}</text>`;
+  svg += `<text transform="translate(24, ${(marginTop + plotH / 2).toFixed(1)}) rotate(-90)" text-anchor="middle" fill="${theme.textColor}" font-size="14" font-weight="600">${escapeXml(effectiveYLabel)}</text>`;
+
+  if (themeKey === "sector_split") {
+    svg += `
+      <g transform="translate(${width - marginRight - 235}, 20)">
+        <circle cx="8" cy="8" r="5" fill="#0f766e"/><text x="18" y="12" fill="${theme.textColor}" font-size="12">Pública</text>
+        <circle cx="82" cy="8" r="5" fill="#2563eb"/><text x="92" y="12" fill="${theme.textColor}" font-size="12">Privada</text>
+        <circle cx="156" cy="8" r="5" fill="#d97706"/><text x="166" y="12" fill="${theme.textColor}" font-size="12">Instituto</text>
+      </g>
+    `;
+  }
+
+  svg += `</svg>`;
+  return svg;
+}
+
+function lerpRgb(c1, c2, t) {
+  const r = Math.round(c1[0] + (c2[0] - c1[0]) * t);
+  const g = Math.round(c1[1] + (c2[1] - c1[1]) * t);
+  const b = Math.round(c1[2] + (c2[2] - c1[2]) * t);
+  return { css: `rgb(${r},${g},${b})`, lum: 0.299 * r + 0.587 * g + 0.114 * b };
+}
+
+function getHeatmapCellColor(val, maxVal, themeKey) {
+  const t = maxVal <= 0 || val <= 0 ? 0 : Math.pow(Math.min(1, val / maxVal), 0.65);
+  const ramps = {
+    pomological: [[251, 245, 230], [217, 155, 102], [110, 38, 37]],
+    solarized_dark: [[7, 54, 66], [38, 139, 210], [251, 191, 36]],
+    viridis: [[244, 246, 249], [33, 145, 140], [68, 1, 84]],
+    default: [[248, 250, 252], [56, 189, 248], [15, 118, 110]],
+  };
+  const ramp = ramps[themeKey] || ramps.default;
+  if (t <= 0.5) {
+    return lerpRgb(ramp[0], ramp[1], t * 2);
+  }
+  return lerpRgb(ramp[1], ramp[2], (t - 0.5) * 2);
+}
+
+function buildTemporalHeatmapSvg(items, periods, opts) {
+  const { themeKey, theme, labelMode = "name_acr", fontFamily, showValues, title, subtitle } = opts;
+  const periodKeys = periods.map(String);
+  const n = items.length;
+  const itemLabels = items.map((i) => formatChartEntityLabel(i, labelMode));
+  const maxLblLen = Math.max(...itemLabels.map((s) => s.length), 18);
+
+  const rotateHeaders = periodKeys.length > 10 && periodKeys.some((p) => p.includes("-"));
+  const marginLeft = Math.min(430, Math.max(220, maxLblLen * 6.2 + 36));
+  const marginRight = 95;
+  const marginTop = (subtitle ? 92 : 74) + (rotateHeaders ? 24 : 0);
+  const marginBottom = 46;
+  const cellW = Math.max(36, Math.min(90, Math.floor(720 / Math.max(1, periodKeys.length))));
+  const rowH = n > 35 ? 22 : n > 18 ? 27 : 34;
+
+  const plotW = cellW * periodKeys.length;
+  const plotH = rowH * n;
+  const width = Math.max(920, marginLeft + plotW + marginRight);
+  const height = marginTop + plotH + marginBottom;
+
+  let maxCellVal = 1;
+  items.forEach((it) => {
+    periodKeys.forEach((pk) => {
+      const v = getItemPeriodValue(it, pk);
+      if (v > maxCellVal) maxCellVal = v;
+    });
+  });
+
+  let svg = `<svg id="mainRenderedSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="font-family: ${escapeXml(fontFamily)};">`;
+  svg += `<rect x="0" y="0" width="${width}" height="${height}" fill="${theme.outerBg}"/>`;
+
+  // Column period headers
+  periodKeys.forEach((pk, pIdx) => {
+    const cx = marginLeft + pIdx * cellW + cellW / 2;
+    const disp = formatPeriodDisplayJs(pk, true);
+    if (rotateHeaders) {
+      svg += `<text transform="translate(${cx.toFixed(1)}, ${marginTop - 8}) rotate(-38)" text-anchor="start" fill="${theme.textColor}" font-size="11" font-weight="700">${escapeXml(disp)}</text>`;
+    } else {
+      svg += `<text x="${cx.toFixed(1)}" y="${marginTop - 10}" text-anchor="middle" fill="${theme.textColor}" font-size="12" font-weight="700">${escapeXml(disp)}</text>`;
+    }
+  });
+  svg += `<text x="${(marginLeft + plotW + 42).toFixed(1)}" y="${marginTop - 10}" text-anchor="middle" fill="${theme.textColor}" font-size="12.5" font-weight="700">Total</text>`;
+
+  const fontSize = n > 35 ? 10.8 : 12;
+  const cellFont = cellW < 44 ? 9.8 : fontSize - 0.5;
+  items.forEach((it, rIdx) => {
+    const ry = marginTop + rIdx * rowH;
+    const yText = itemLabels[rIdx].length > 62 ? itemLabels[rIdx].slice(0, 60) + "…" : itemLabels[rIdx];
+    svg += `<text x="${marginLeft - 10}" y="${(ry + rowH * 0.64).toFixed(1)}" text-anchor="end" fill="${theme.mutedColor}" font-size="${fontSize}">${escapeXml(yText)}</text>`;
+
+    let rowSum = 0;
+    periodKeys.forEach((pk, pIdx) => {
+      const val = getItemPeriodValue(it, pk);
+      rowSum += val;
+      const cx = marginLeft + pIdx * cellW;
+      const cellCol = getHeatmapCellColor(val, maxCellVal, themeKey);
+      const txtFill = cellCol.lum < 140 ? "#ffffff" : "#0f172a";
+      svg += `<rect x="${(cx + 1).toFixed(1)}" y="${(ry + 1).toFixed(1)}" width="${(cellW - 2).toFixed(1)}" height="${(rowH - 2).toFixed(1)}" fill="${cellCol.css}" rx="3"><title>${escapeXml(it.acronym || it.institution_name)} (${formatPeriodDisplayJs(pk, false)}): ${val.toLocaleString()}</title></rect>`;
+      if (showValues && (cellW >= 34 || val > 0)) {
+        svg += `<text x="${(cx + cellW / 2).toFixed(1)}" y="${(ry + rowH * 0.65).toFixed(1)}" text-anchor="middle" fill="${txtFill}" font-size="${cellFont}" font-weight="${val > 0 ? 600 : 400}">${val.toLocaleString()}</text>`;
+      }
+    });
+
+    svg += `<text x="${(marginLeft + plotW + 42).toFixed(1)}" y="${(ry + rowH * 0.65).toFixed(1)}" text-anchor="middle" fill="${theme.textColor}" font-size="${fontSize}" font-weight="700">${rowSum.toLocaleString()}</text>`;
+  });
+
+  svg += `<text x="${marginLeft}" y="30" fill="${theme.textColor}" font-size="20" font-weight="700">${escapeXml(title)}</text>`;
+  if (subtitle) {
+    svg += `<text x="${marginLeft}" y="50" fill="${theme.mutedColor}" font-size="13">${escapeXml(subtitle)}</text>`;
+  }
+  svg += `</svg>`;
+  return svg;
+}
+
+function buildYearlyAggregateBarsSvg(items, periods, opts) {
+  const { theme, fontFamily, showValues, paintedEffect, title, subtitle, xLabel, yLabel } = opts;
+  const periodKeys = periods.map(String);
+  const rotateXTicks = periodKeys.length > 10 && periodKeys.some((p) => p.includes("-"));
+  const width = Math.max(1040, periodKeys.length * 34 + 160);
+  const height = rotateXTicks ? 670 : 640;
+  const marginTop = subtitle ? 84 : 64;
+  const marginBottom = rotateXTicks ? 96 : 74;
+  const marginLeft = 88;
+  const marginRight = 50;
+  const plotW = width - marginLeft - marginRight;
+  const plotH = height - marginTop - marginBottom;
+
+  const periodStats = periodKeys.map((pk) => {
+    let pubUniv = 0;
+    let privUniv = 0;
+    let pubInst = 0;
+    items.forEach((it) => {
+      const v = getItemPeriodValue(it, pk);
+      if (it.category === "Research Institute") pubInst += v;
+      else if (it.inst_type === "Private") privUniv += v;
+      else pubUniv += v;
+    });
+    return { pk, pubUniv, privUniv, pubInst, total: pubUniv + privUniv + pubInst };
+  });
+
+  const maxTot = Math.max(...periodStats.map((s) => s.total), 10);
+  const yMax = maxTot * 1.12;
+  const yScale = (v) => marginTop + plotH - (v / yMax) * plotH;
+
+  let svg = `<svg id="mainRenderedSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="font-family: ${escapeXml(fontFamily)};">`;
+  svg += buildSvgFilterDefs(paintedEffect, theme.outerBg);
+  svg += `<rect x="0" y="0" width="${width}" height="${height}" fill="${theme.outerBg}"/>`;
+  svg += `<rect x="${marginLeft}" y="${marginTop}" width="${plotW}" height="${plotH}" fill="${theme.panelBg}" rx="4"/>`;
+
+  for (let i = 0; i <= 5; i++) {
+    const val = Math.round((maxTot / 5) * i);
+    const y = yScale(val).toFixed(1);
+    svg += `<line x1="${marginLeft}" y1="${y}" x2="${marginLeft + plotW}" y2="${y}" stroke="${theme.gridColor}" stroke-width="1.2"/>`;
+    svg += `<text x="${marginLeft - 10}" y="${(parseFloat(y) + 4).toFixed(1)}" text-anchor="end" fill="${theme.mutedColor}" font-size="12">${val.toLocaleString()}</text>`;
+  }
+
+  const colW = plotW / periodKeys.length;
+  const barW = Math.min(68, Math.max(12, colW * 0.65));
+  const trendPts = [];
+
+  periodStats.forEach((st, idx) => {
+    const cx = marginLeft + colW * (idx + 0.5);
+    const base = marginTop + plotH;
+    const hPub = (st.pubUniv / yMax) * plotH;
+    const hPriv = (st.privUniv / yMax) * plotH;
+    const hInst = (st.pubInst / yMax) * plotH;
+
+    let curY = base;
+    if (hPub > 0) {
+      curY -= hPub;
+      svg += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hPub.toFixed(1)}" fill="#0f766e"/>`;
+    }
+    if (hPriv > 0) {
+      curY -= hPriv;
+      svg += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hPriv.toFixed(1)}" fill="#2563eb"/>`;
+    }
+    if (hInst > 0) {
+      curY -= hInst;
+      svg += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hInst.toFixed(1)}" fill="#d97706"/>`;
+    }
+
+    trendPts.push({ x: cx, y: yScale(st.total) });
+    if (showValues) {
+      svg += `<text x="${cx.toFixed(1)}" y="${(yScale(st.total) - 8).toFixed(1)}" text-anchor="middle" fill="${theme.textColor}" font-size="${periodKeys.length > 20 ? 10 : 12}" font-weight="700">${st.total.toLocaleString()}</text>`;
+    }
+    const disp = formatPeriodDisplayJs(st.pk, periodKeys.length > 10);
+    if (rotateXTicks) {
+      svg += `<text transform="translate(${cx.toFixed(1)}, ${marginTop + plotH + 14}) rotate(-38)" text-anchor="end" fill="${theme.textColor}" font-size="11.2" font-weight="600">${escapeXml(disp)}</text>`;
+    } else {
+      svg += `<text x="${cx.toFixed(1)}" y="${marginTop + plotH + 22}" text-anchor="middle" fill="${theme.textColor}" font-size="12" font-weight="600">${escapeXml(disp)}</text>`;
+    }
+  });
+
+  if (trendPts.length >= 2) {
+    const trendD = buildMonotoneCubicPath(trendPts);
+    svg += `<path d="${trendD}" fill="none" stroke="${theme.vlineColor}" stroke-width="2.2" stroke-dasharray="5,4"/>`;
+    trendPts.forEach((p) => {
+      svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.6" fill="${theme.vlineColor}"/>`;
+    });
+  }
+
+  // Sector legend
+  svg += `
+    <g transform="translate(${width - marginRight - 300}, 20)">
+      <rect x="0" y="2" width="11" height="11" rx="2" fill="#0f766e"/><text x="15" y="12" fill="${theme.textColor}" font-size="11.5">Univ. Pública</text>
+      <rect x="102" y="2" width="11" height="11" rx="2" fill="#2563eb"/><text x="117" y="12" fill="${theme.textColor}" font-size="11.5">Univ. Privada</text>
+      <rect x="206" y="2" width="11" height="11" rx="2" fill="#d97706"/><text x="221" y="12" fill="${theme.textColor}" font-size="11.5">Inst. Público</text>
+    </g>
+  `;
+
+  svg += `<text x="${marginLeft}" y="32" fill="${theme.textColor}" font-size="20" font-weight="700">${escapeXml(title)}</text>`;
+  if (subtitle) {
+    svg += `<text x="${marginLeft}" y="52" fill="${theme.mutedColor}" font-size="13">${escapeXml(subtitle)}</text>`;
+  }
+  svg += `<text x="${marginLeft + plotW / 2}" y="${height - 16}" text-anchor="middle" fill="${theme.textColor}" font-size="14" font-weight="600">${escapeXml(xLabel)}</text>`;
+  svg += `<text transform="translate(24, ${marginTop + plotH / 2}) rotate(-90)" text-anchor="middle" fill="${theme.textColor}" font-size="14" font-weight="600">${escapeXml(yLabel)}</text>`;
+  svg += `</svg>`;
+  return svg;
+}
+
+function buildMiniSparklineSvg(vals, color = "#0f766e") {
+  if (!vals || vals.length < 2) return "";
+  const w = 58;
+  const h = 18;
+  const maxV = Math.max(...vals, 1);
+  const minV = Math.min(...vals, 0);
+  const span = maxV - minV || 1;
+  const pts = vals
+    .map((v, i) => {
+      const x = 2 + (i / (vals.length - 1)) * (w - 4);
+      const y = h - 3 - ((v - minV) / span) * (h - 6);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  const lastY = (h - 3 - ((vals[vals.length - 1] - minV) / span) * (h - 6)).toFixed(1);
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="vertical-align:middle;margin-right:5px;"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${w - 2}" cy="${lastY}" r="2.2" fill="${color}"/></svg>`;
+}
+
 function renderComparisonTable(items) {
   const search = (document.getElementById("compTableSearch").value || "").toLowerCase().trim();
   const totalSum = items.reduce((s, i) => s + (i.total_results || 0), 0) || 1;
+  const thead = document.getElementById("comparisonTableHead");
   const tbody = document.querySelector("#comparisonDataTable tbody");
+  const periods = getActivePeriods();
+  const isMulti = isActiveRunMultiYear() && periods.length > 1;
 
   const filtered = search
     ? items.filter(
@@ -787,6 +1644,91 @@ function renderComparisonTable(items) {
           (i.city || "").toLowerCase().includes(search)
       )
     : items;
+
+  if (isMulti) {
+    const compactHdr = periods.length > 8;
+    if (thead) {
+      const pHeaders = periods
+        .map((p) => `<th class="num-col" style="white-space:nowrap;">${escapeXml(formatPeriodDisplayJs(p, compactHdr))}</th>`)
+        .join("");
+      const firstLbl = formatPeriodDisplayJs(periods[0], true);
+      const lastLbl = formatPeriodDisplayJs(periods[periods.length - 1], true);
+      thead.innerHTML = `
+        <tr>
+          <th>#</th>
+          <th>Identificadores (AF-ID / ROR)</th>
+          <th>Acrónimo</th>
+          <th>Entidad</th>
+          <th>Sector</th>
+          ${pHeaders}
+          <th class="num-col">Total</th>
+          <th>Tendencia (${escapeXml(firstLbl)}→${escapeXml(lastLbl)})</th>
+        </tr>
+      `;
+    }
+
+    tbody.innerHTML = filtered
+      .map((item, idx) => {
+        const badgeClass =
+          item.category === "Research Institute"
+            ? "badge-institute"
+            : item.inst_type === "Public"
+            ? "badge-public"
+            : "badge-private";
+        const acrHtml = item.acronym
+          ? `<span class="acr-badge">${escapeXml(item.acronym)}</span>`
+          : "—";
+        const pVals = periods.map((p) => getItemPeriodValue(item, p));
+        const rowTotal = pVals.reduce((a, b) => a + b, 0);
+        const vFirst = pVals[0] ?? 0;
+        const vLast = pVals[pVals.length - 1] ?? 0;
+        const delta = vLast - vFirst;
+        const pctText =
+          vFirst > 0
+            ? ` (${delta >= 0 ? "+" : ""}${((delta / vFirst) * 100).toFixed(0)}%)`
+            : vLast > 0
+            ? " (nuevo)"
+            : "";
+        const growthClass = delta > 0 ? "growth-pos" : delta < 0 ? "growth-neg" : "growth-flat";
+        const sparkColor = delta > 0 ? "#15803d" : delta < 0 ? "#b91c1c" : "#64748b";
+        const sparkSvg = buildMiniSparklineSvg(pVals, sparkColor);
+        const pCols = pVals
+          .map((v) => `<td class="num-col">${v.toLocaleString()}</td>`)
+          .join("");
+
+        return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td>${renderEntityIdBadgesHtml(item)}</td>
+            <td>${acrHtml}</td>
+            <td><strong>${escapeXml(item.institution_name)}</strong></td>
+            <td><span class="badge ${badgeClass}">${escapeXml(item.inst_type)}</span></td>
+            ${pCols}
+            <td class="num-col"><strong>${rowTotal.toLocaleString()}</strong></td>
+            <td style="white-space:nowrap;">${sparkSvg}<span class="${growthClass}">${delta >= 0 ? "+" : ""}${delta.toLocaleString()}${pctText}</span></td>
+          </tr>
+        `;
+      })
+      .join("");
+    return;
+  }
+
+  if (thead) {
+    thead.innerHTML = `
+      <tr>
+        <th>#</th>
+        <th>Identificadores (AF-ID / ROR)</th>
+        <th>Acrónimo</th>
+        <th>Entidad</th>
+        <th>Categoría</th>
+        <th>Sector</th>
+        <th>Ciudad</th>
+        <th class="num-col">Publicaciones</th>
+        <th class="num-col">% del Total</th>
+        <th>Consulta Scopus</th>
+      </tr>
+    `;
+  }
 
   tbody.innerHTML = filtered
     .map((item, idx) => {
@@ -826,6 +1768,8 @@ function bindComparisonControls() {
   // Live reactive graph controls
   [
     "chartTypeSelect", "chartThemeSelect", "chartLabelModeSelect",
+    "timelineMetricSelect", "timelineCurveSelect", "chartYearSliceSelect",
+    "chartEntityFocusInput",
     "chartTitleInput", "chartSubtitleInput", "chartXLabelInput", "chartYLabelInput",
     "chartTopN", "chartSectorFilter", "chartCityFilter", "chartRefLineMode",
     "chartRefLineVal", "chartAspectSelect", "chartFontSelect", "chartShowValues",
@@ -842,26 +1786,88 @@ function bindComparisonControls() {
     renderComparisonTable(getFilteredComparisonItems());
   });
 
-  // Toggle New Comparison Query Builder
+  // Toggle New Comparison Query Builder & Combine Saved Runs Cards
   document.getElementById("btnOpenNewComparison").addEventListener("click", () => {
+    document.getElementById("combineRunsCard")?.classList.add("hidden");
     document.getElementById("newComparisonCard").classList.remove("hidden");
+    renderYearSelectorChips();
   });
   document.getElementById("btnCloseNewComparison").addEventListener("click", () => {
     document.getElementById("newComparisonCard").classList.add("hidden");
   });
 
-  // Preset selection pills
-  document.querySelectorAll(".pill-btn").forEach((btn) => {
+  document.getElementById("btnOpenCombineRuns")?.addEventListener("click", () => {
+    document.getElementById("newComparisonCard").classList.add("hidden");
+    renderCombineRunsChecklist();
+    document.getElementById("combineRunsCard").classList.remove("hidden");
+  });
+  document.getElementById("btnCloseCombineRuns")?.addEventListener("click", () => {
+    document.getElementById("combineRunsCard").classList.add("hidden");
+  });
+  document.getElementById("btnExecuteCombineRuns")?.addEventListener("click", executeCombineRuns);
+
+  // Institution preset selection pills
+  document.querySelectorAll(".pill-btn[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => applyInstitutionPreset(btn.dataset.preset));
+  });
+
+  // Year preset selection pills
+  document.querySelectorAll(".year-preset-btn[data-ypreset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ySpec = btn.dataset.ypreset;
+      document.getElementById("compQueryYear").value = ySpec;
+      const yrs = parseYearsSpecJs(ySpec);
+      const monthsOn = Boolean(document.getElementById("compEnableMonths")?.checked);
+      const totalPts = monthsOn ? yrs.length * STATE.selectedMonthSet.size : yrs.length;
+      document.getElementById("compTimelineBreakdown").checked = totalPts > 1;
+      renderYearSelectorChips();
+      renderMonthSelectorChips();
+      updateQueryPreview();
+    });
+  });
+
+  // Month toggle & Month preset selection pills
+  document.getElementById("compEnableMonths")?.addEventListener("change", (e) => {
+    const monthsOn = e.target.checked;
+    const yrs = parseYearsSpecJs(document.getElementById("compQueryYear").value);
+    const totalPts = monthsOn ? yrs.length * STATE.selectedMonthSet.size : yrs.length;
+    document.getElementById("compTimelineBreakdown").checked = totalPts > 1;
+    renderMonthSelectorChips();
+    updateQueryPreview();
+  });
+
+  document.querySelectorAll(".month-preset-btn[data-mpreset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mList = parseMonthsPresetJs(btn.dataset.mpreset);
+      STATE.selectedMonthSet = new Set(mList);
+      const yrs = parseYearsSpecJs(document.getElementById("compQueryYear").value);
+      const totalPts = yrs.length * STATE.selectedMonthSet.size;
+      document.getElementById("compTimelineBreakdown").checked = totalPts > 1;
+      renderMonthSelectorChips();
+      updateQueryPreview();
+    });
   });
 
   document.getElementById("instFilterSearch").addEventListener("input", () => {
     renderInstitutionChecklistItems();
   });
 
-  ["compQueryYear", "compQuerySubj", "compQueryOA"].forEach((id) => {
-    document.getElementById(id).addEventListener("input", updateQueryPreview);
-    document.getElementById(id).addEventListener("change", updateQueryPreview);
+  document.getElementById("compQueryYear").addEventListener("input", () => {
+    const yrs = parseYearsSpecJs(document.getElementById("compQueryYear").value);
+    const monthsOn = Boolean(document.getElementById("compEnableMonths")?.checked);
+    const totalPts = monthsOn ? yrs.length * STATE.selectedMonthSet.size : yrs.length;
+    document.getElementById("compTimelineBreakdown").checked = totalPts > 1;
+    renderYearSelectorChips();
+    renderMonthSelectorChips();
+    updateQueryPreview();
+  });
+
+  ["compQuerySubj", "compQueryOA", "compTimelineBreakdown"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("input", updateQueryPreview);
+      el.addEventListener("change", updateQueryPreview);
+    }
   });
 
   document.getElementById("btnRunComparisonJob").addEventListener("click", launchComparisonJob);
@@ -1019,6 +2025,154 @@ function renderInstitutionChecklistItems() {
   });
 }
 
+const SELECTABLE_CHIP_YEARS = [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026];
+
+function renderYearSelectorChips() {
+  const container = document.getElementById("yearChipsContainer");
+  if (!container) return;
+  const rawVal = document.getElementById("compQueryYear")?.value || "2022-2026";
+  const activeYears = parseYearsSpecJs(rawVal);
+  const activeSet = new Set(activeYears);
+
+  const badge = document.getElementById("selectedYearsBadge");
+  if (badge) {
+    badge.textContent =
+      activeYears.length === 1 ? `1 año (${activeYears[0]})` : `${activeYears.length} años`;
+  }
+
+  container.innerHTML = SELECTABLE_CHIP_YEARS.map((yr) => {
+    const activeCls = activeSet.has(yr) ? "active" : "";
+    return `<button type="button" class="year-chip ${activeCls}" data-chip-year="${yr}">${yr}</button>`;
+  }).join("");
+
+  container.querySelectorAll(".year-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const yr = parseInt(chip.dataset.chipYear, 10);
+      const nextSet = new Set(parseYearsSpecJs(document.getElementById("compQueryYear").value));
+      if (nextSet.has(yr)) {
+        if (nextSet.size > 1) nextSet.delete(yr);
+      } else {
+        nextSet.add(yr);
+      }
+      const nextYears = Array.from(nextSet).sort((a, b) => a - b);
+      document.getElementById("compQueryYear").value = formatYearsLabelJs(nextYears);
+      const monthsOn = Boolean(document.getElementById("compEnableMonths")?.checked);
+      const totalPts = monthsOn ? nextYears.length * STATE.selectedMonthSet.size : nextYears.length;
+      document.getElementById("compTimelineBreakdown").checked = totalPts > 1;
+      renderYearSelectorChips();
+      renderMonthSelectorChips();
+      updateQueryPreview();
+    });
+  });
+}
+
+function renderMonthSelectorChips() {
+  const panel = document.getElementById("monthSelectorPanel");
+  const container = document.getElementById("monthChipsContainer");
+  const enabled = Boolean(document.getElementById("compEnableMonths")?.checked);
+  if (panel) panel.classList.toggle("hidden", !enabled);
+  if (!container) return;
+
+  if (STATE.selectedMonthSet.size === 0) {
+    for (let m = 1; m <= 12; m++) STATE.selectedMonthSet.add(m);
+  }
+  const monthsArr = Array.from(STATE.selectedMonthSet).sort((a, b) => a - b);
+  const badge = document.getElementById("selectedMonthsBadge");
+  if (badge) {
+    const lbl = formatMonthsLabelEsJs(monthsArr);
+    badge.textContent = `${monthsArr.length} ${monthsArr.length === 1 ? "mes" : "meses"}: ${lbl}`;
+  }
+
+  const yrs = parseYearsSpecJs(document.getElementById("compQueryYear")?.value || "2022-2026");
+  const ptTag = document.getElementById("monthlyPointCountTag");
+  if (ptTag) {
+    const pts = Math.max(1, yrs.length) * monthsArr.length;
+    ptTag.textContent = `${pts} ${pts === 1 ? "periodo" : "periodos"}`;
+  }
+
+  let html = "";
+  for (let m = 1; m <= 12; m++) {
+    const activeCls = STATE.selectedMonthSet.has(m) ? "active" : "";
+    html += `<button type="button" class="month-chip ${activeCls}" data-chip-month="${m}">${MONTH_ABBR_ES_JS[m]}</button>`;
+  }
+  container.innerHTML = html;
+
+  container.querySelectorAll(".month-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const m = parseInt(chip.dataset.chipMonth, 10);
+      if (STATE.selectedMonthSet.has(m)) {
+        if (STATE.selectedMonthSet.size > 1) STATE.selectedMonthSet.delete(m);
+      } else {
+        STATE.selectedMonthSet.add(m);
+      }
+      const curYrs = parseYearsSpecJs(document.getElementById("compQueryYear")?.value || "2025");
+      document.getElementById("compTimelineBreakdown").checked =
+        curYrs.length * STATE.selectedMonthSet.size > 1;
+      renderMonthSelectorChips();
+      updateQueryPreview();
+    });
+  });
+}
+
+function renderCombineRunsChecklist() {
+  const box = document.getElementById("combineRunsChecklist");
+  if (!box) return;
+  if (!STATE.comparisonRuns.length) {
+    box.innerHTML = `<div style="padding:8px;color:#64748b;">No hay evaluaciones guardadas aún.</div>`;
+    return;
+  }
+  box.innerHTML = STATE.comparisonRuns
+    .map((r) => {
+      return `
+        <div class="checklist-item">
+          <label title="${escapeXml(r.title)}">
+            <input type="checkbox" data-combine-run-id="${r.id}" />
+            <span class="acr-badge">${escapeXml(r.year)}</span>
+            <span class="checklist-item-text">${escapeXml(r.title)}</span>
+          </label>
+          <span class="city-tag">${escapeXml(r.subj_area)} · ${r.institution_count} ent.</span>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function executeCombineRuns() {
+  const box = document.getElementById("combineRunsChecklist");
+  const alertBox = document.getElementById("combineRunsAlertBox");
+  const checkedIds = Array.from(box.querySelectorAll("input[type=checkbox]:checked")).map((cb) =>
+    parseInt(cb.dataset.combineRunId, 10)
+  );
+  if (checkedIds.length < 2) {
+    alertBox.className = "alert-box error";
+    alertBox.textContent = "Selecciona al menos 2 evaluaciones de distintos años para combinar.";
+    alertBox.classList.remove("hidden");
+    return;
+  }
+
+  const title = document.getElementById("combineRunsTitle").value.trim();
+  const res = await fetch("/api/comparisons/combine", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ run_ids: checkedIds, title }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    alertBox.className = "alert-box error";
+    alertBox.textContent = data.error || "No fue posible combinar las evaluaciones.";
+    alertBox.classList.remove("hidden");
+    return;
+  }
+
+  alertBox.classList.add("hidden");
+  document.getElementById("combineRunsTitle").value = "";
+  document.getElementById("combineRunsCard").classList.add("hidden");
+  await loadBootstrapData();
+  if (data.run_id) {
+    await loadComparisonRun(data.run_id);
+  }
+}
+
 let _previewReqSeq = 0;
 
 async function updateQueryPreview() {
@@ -1027,9 +2181,12 @@ async function updateQueryPreview() {
     Array.from(STATE.selectedInstSet)[0] ||
     (STATE.institutions[0] && STATE.institutions[0].entity_uid) ||
     "60104441";
-  const year = document.getElementById("compQueryYear").value || "2025";
+  const year = document.getElementById("compQueryYear").value || "2022-2026";
   const subj = document.getElementById("compQuerySubj").value || "ALL";
   const oa = document.getElementById("compQueryOA").checked;
+  const enable_months = Boolean(document.getElementById("compEnableMonths")?.checked);
+  const months = Array.from(STATE.selectedMonthSet).sort((a, b) => a - b);
+  const timeline_breakdown = document.getElementById("compTimelineBreakdown")?.checked ?? true;
 
   try {
     const res = await fetch("/api/preview-query", {
@@ -1038,6 +2195,9 @@ async function updateQueryPreview() {
       body: JSON.stringify({
         entity_ref: sampleUid,
         year,
+        enable_months,
+        months,
+        timeline_breakdown,
         subj_area: subj,
         open_access_only: oa,
       }),
@@ -1045,7 +2205,13 @@ async function updateQueryPreview() {
     if (!res.ok || reqId !== _previewReqSeq) return;
     const data = await res.json();
     if (data.query) {
-      document.getElementById("compQueryPreview").textContent = data.query;
+      let extraNote = "";
+      if (enable_months) {
+        extraNote = `  /* Atomizado por mes (${data.months_label}): ${data.period_count} periodos YYYY-MM vía prism:coverDate */`;
+      } else if (data.is_multi_year && data.parsed_years?.length > 1) {
+        extraNote = `  /* Serie temporal: ${data.parsed_years.length} años (${data.years_label}) */`;
+      }
+      document.getElementById("compQueryPreview").textContent = `${data.query}${extraNote}`;
     }
   } catch (_err) {
     // Fallback preview if offline
@@ -1058,20 +2224,41 @@ async function launchComparisonJob() {
     alert("Selecciona al menos una entidad (AF-ID / ROR) para consultar en Scopus.");
     return;
   }
-  const year = document.getElementById("compQueryYear").value || "2025";
+  const rawYearStr = document.getElementById("compQueryYear").value || "2022-2026";
+  const parsedYears = parseYearsSpecJs(rawYearStr);
+  if (parsedYears.length === 0) {
+    alert("Ingresa al menos un año válido de 4 dígitos (ej. 2025 o 2021-2026).");
+    return;
+  }
+  const enable_months = Boolean(document.getElementById("compEnableMonths")?.checked);
+  const months = Array.from(STATE.selectedMonthSet).sort((a, b) => a - b);
+  const yearLabel = formatYearsLabelJs(parsedYears);
+  const periodLabel = enable_months
+    ? `${yearLabel} (${formatMonthsLabelEsJs(months)})`
+    : yearLabel;
+  const totalPeriods = enable_months ? parsedYears.length * months.length : parsedYears.length;
+  const timeline_breakdown =
+    totalPeriods > 1 && Boolean(document.getElementById("compTimelineBreakdown")?.checked);
   const subj_area = document.getElementById("compQuerySubj").value || "ALL";
   const open_access_only = document.getElementById("compQueryOA").checked;
   const sleep_time = parseFloat(document.getElementById("compSleepTime").value || "0.5");
-  const title =
-    document.getElementById("compQueryTitle").value.trim() ||
-    `Publicaciones Scopus (${year} — ${subj_area})`;
+  const defaultTitle = timeline_breakdown
+    ? enable_months
+      ? `Evolución Mensual Scopus (${periodLabel} — ${subj_area})`
+      : `Evolución Temporal Scopus (${periodLabel} — ${subj_area})`
+    : `Publicaciones Scopus (${periodLabel} — ${subj_area})`;
+  const title = document.getElementById("compQueryTitle").value.trim() || defaultTitle;
 
   const res = await fetch("/api/jobs/comparison", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       title,
-      year,
+      year: yearLabel,
+      years: parsedYears,
+      enable_months,
+      months,
+      timeline_breakdown,
       subj_area,
       open_access_only,
       sleep_time,

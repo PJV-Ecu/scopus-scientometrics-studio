@@ -17,18 +17,24 @@ BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
 from database import (
+    APP_VERSION,
     find_institution,
     format_afids,
+    format_months_label_es,
+    format_years_label,
     get_connection,
     init_db,
     normalize_afids,
     normalize_ror_id,
+    parse_months_spec,
+    parse_years_spec,
     upsert_institution,
 )
 from scopus_client import (
     JOBS,
     JOBS_LOCK,
     build_scopus_query,
+    combine_comparison_runs,
     compute_word_frequencies,
     generate_csv_bytes,
     generate_xlsx_bytes,
@@ -150,8 +156,9 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/export/comparison/"):
             run_id_str = path.split("/")[-1]
             fmt = query_params.get("format", ["csv"])[0].lower()
+            layout = query_params.get("layout", ["matrix"])[0].lower()
             if run_id_str.isdigit():
-                return self._handle_export_comparison(int(run_id_str), fmt)
+                return self._handle_export_comparison(int(run_id_str), fmt, layout)
 
         if path.startswith("/api/export/dataset/"):
             ds_id_str = path.split("/")[-1]
@@ -212,6 +219,9 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
         if path == "/api/comparisons/update-item":
             return self._handle_update_comparison_item(body)
 
+        if path == "/api/comparisons/combine":
+            return self._handle_combine_comparisons(body)
+
         return self._send_json({"error": "Not found"}, 404)
 
     def do_DELETE(self):
@@ -225,6 +235,7 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
             run_id_str = path.split("/")[-1]
             if run_id_str.isdigit():
                 conn = get_connection()
+                conn.execute("DELETE FROM comparison_yearly_items WHERE run_id = ?", (int(run_id_str),))
                 conn.execute("DELETE FROM comparison_items WHERE run_id = ?", (int(run_id_str),))
                 conn.execute("DELETE FROM comparison_runs WHERE id = ?", (int(run_id_str),))
                 conn.commit()
@@ -295,6 +306,7 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
 
         return self._send_json(
             {
+                "app_version": APP_VERSION,
                 "settings": {
                     "has_api_key": bool(raw_key),
                     "masked_api_key": masked_key,
@@ -321,18 +333,60 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
         entity = find_institution(conn, entity_ref)
         conn.close()
 
+        raw_year = body.get("years") if body.get("years") else body.get("year", "2025")
+        parsed_years = parse_years_spec(raw_year)
+        enable_months = bool(body.get("enable_months", False))
+        parsed_months = parse_months_spec(body.get("months") or "1-12") if enable_months else []
+        if enable_months and not parsed_months:
+            parsed_months = list(range(1, 13))
+
+        periods = (
+            [f"{y:04d}-{m:02d}" for y in parsed_years for m in parsed_months]
+            if (enable_months and parsed_years)
+            else [str(y) for y in parsed_years]
+        )
+        timeline_breakdown = bool(body.get("timeline_breakdown", len(periods) > 1))
+        is_time_series = len(periods) > 1 and timeline_breakdown
+        year_arg = parsed_years if parsed_years else raw_year
+
         q = build_scopus_query(
             entity_ref=entity or entity_ref,
-            year=body.get("year", "2025"),
+            year=year_arg,
             subj_area=body.get("subj_area", "ALL"),
             open_access_only=bool(body.get("open_access_only", False)),
             afid=body.get("afid", ""),
             ror_id=body.get("ror_id", ""),
             extra_filter=body.get("extra_filter", ""),
+            months=parsed_months if (enable_months and len(parsed_months) < 12) else None,
+            include_month_clause=bool(enable_months and len(parsed_months) < 12),
         )
+        sample_single_year_q = ""
+        if len(parsed_years) > 1 and timeline_breakdown:
+            sample_single_year_q = build_scopus_query(
+                entity_ref=entity or entity_ref,
+                year=str(parsed_years[-1]),
+                subj_area=body.get("subj_area", "ALL"),
+                open_access_only=bool(body.get("open_access_only", False)),
+                afid=body.get("afid", ""),
+                ror_id=body.get("ror_id", ""),
+                extra_filter=body.get("extra_filter", ""),
+            )
+
+        months_label = format_months_label_es(parsed_months) if enable_months else ""
+        base_years_label = format_years_label(parsed_years) if parsed_years else str(raw_year)
+        full_period_label = f"{base_years_label} ({months_label})" if months_label else base_years_label
+
         return self._send_json(
             {
                 "query": q,
+                "sample_year_query": sample_single_year_q,
+                "parsed_years": parsed_years,
+                "parsed_months": parsed_months,
+                "months_label": months_label,
+                "period_count": len(periods),
+                "granularity": "month" if (enable_months and is_time_series) else "year",
+                "years_label": full_period_label,
+                "is_multi_year": is_time_series,
                 "entity_uid": entity["entity_uid"] if entity else "",
                 "ror_id": entity["ror_id"] if entity else normalize_ror_id(entity_ref),
                 "afid": entity["afid"] if entity else format_afids(entity_ref),
@@ -352,8 +406,85 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
                 (run_id,),
             ).fetchall()
         ]
+        yearly_items = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM comparison_yearly_items WHERE run_id = ? ORDER BY year ASC, month ASC, total_results DESC",
+                (run_id,),
+            ).fetchall()
+        ]
         conn.close()
-        return self._send_json({"run": dict(run), "items": items})
+
+        run_dict = dict(run)
+        if yearly_items:
+            years = sorted({int(y["year"]) for y in yearly_items})
+        elif run_dict.get("years_json"):
+            try:
+                years = sorted({int(y) for y in json.loads(run_dict["years_json"])})
+            except Exception:
+                years = parse_years_spec(run_dict.get("year", ""))
+        else:
+            years = parse_years_spec(run_dict.get("year", ""))
+
+        has_monthly_rows = any(int(yi.get("month") or 0) > 0 for yi in yearly_items)
+        granularity = "month" if (run_dict.get("granularity") == "month" or has_monthly_rows) else "year"
+
+        if yearly_items:
+            if has_monthly_rows:
+                periods = sorted(
+                    {
+                        yi.get("period_key") or f"{int(yi['year']):04d}-{int(yi.get('month') or 1):02d}"
+                        for yi in yearly_items
+                    }
+                )
+            else:
+                periods = [str(y) for y in years]
+        elif run_dict.get("periods_json"):
+            try:
+                periods = [str(p) for p in json.loads(run_dict["periods_json"]) if p]
+            except Exception:
+                periods = [str(y) for y in years]
+        else:
+            periods = [str(y) for y in years]
+
+        # Attach per-entity period_counts & yearly_counts maps for frontend timeline & pivot rendering
+        by_uid_period: dict[str, dict[str, int]] = {}
+        by_uid_year: dict[str, dict[str, int]] = {}
+        for yi in yearly_items:
+            key = yi.get("entity_uid") or yi.get("institution_name") or ""
+            yr_s = str(yi["year"])
+            m_i = int(yi.get("month") or 0)
+            pkey = yi.get("period_key") or (f"{int(yi['year']):04d}-{m_i:02d}" if m_i > 0 else yr_s)
+            val = int(yi.get("total_results", 0) or 0)
+            by_uid_period.setdefault(key, {})[pkey] = val
+            by_uid_year.setdefault(key, {})[yr_s] = by_uid_year.get(key, {}).get(yr_s, 0) + val
+
+        for it in items:
+            key = it.get("entity_uid") or it.get("institution_name") or ""
+            if key in by_uid_period:
+                it["period_counts"] = {p: by_uid_period[key].get(p, 0) for p in periods}
+                it["yearly_counts"] = {str(y): by_uid_year.get(key, {}).get(str(y), 0) for y in years}
+            elif len(periods) == 1:
+                tot = int(it.get("total_results", 0) or 0)
+                it["period_counts"] = {periods[0]: tot}
+                it["yearly_counts"] = {str(years[0]): tot} if len(years) == 1 else {}
+            else:
+                it["period_counts"] = {}
+                it["yearly_counts"] = {}
+
+        is_series = bool(run_dict.get("is_multi_year")) or len(periods) > 1
+        run_dict["is_multi_year"] = 1 if is_series else 0
+        run_dict["granularity"] = granularity if is_series else "year"
+        return self._send_json(
+            {
+                "run": run_dict,
+                "items": items,
+                "years": years,
+                "periods": periods,
+                "granularity": run_dict["granularity"],
+                "yearly_items": yearly_items,
+            }
+        )
 
     def _handle_get_dataset(self, ds_id: int):
         conn = get_connection()
@@ -529,55 +660,214 @@ class ScopusStudioHandler(BaseHTTPRequestHandler):
         conn.close()
         return self._handle_get_comparison(run_id)
 
-    def _handle_export_comparison(self, run_id: int, fmt: str):
+    def _handle_combine_comparisons(self, body: dict):
+        run_ids = body.get("run_ids") or []
+        title = str(body.get("title", "")).strip()
+        subtitle = str(body.get("subtitle", "")).strip()
+        try:
+            res = combine_comparison_runs(run_ids=run_ids, title=title, subtitle=subtitle)
+            return self._send_json({"ok": True, **res})
+        except Exception as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+    def _handle_export_comparison(self, run_id: int, fmt: str, layout: str = "matrix"):
         conn = get_connection()
         run = conn.execute("SELECT * FROM comparison_runs WHERE id = ?", (run_id,)).fetchone()
         if not run:
             conn.close()
             return self._send_json({"error": "Not found"}, 404)
         items = conn.execute(
-            "SELECT * FROM comparison_items WHERE run_id = ? ORDER BY total_results DESC",
+            "SELECT * FROM comparison_items WHERE run_id = ? ORDER BY total_results DESC, institution_name ASC",
+            (run_id,),
+        ).fetchall()
+        yearly_items = conn.execute(
+            "SELECT * FROM comparison_yearly_items WHERE run_id = ? ORDER BY year ASC, month ASC, total_results DESC",
             (run_id,),
         ).fetchall()
         conn.close()
 
-        headers = [
-            "Rank",
-            "Entity_UID",
-            "Scopus_AFID",
-            "ROR_ID",
-            "Acronym",
-            "Institution_Label",
-            "Category",
-            "Type",
-            "City",
-            "Year",
-            "Subject_Area",
-            "Total_Results",
-            "Scopus_Query",
-        ]
-        rows = [
-            [
-                idx,
-                r["entity_uid"],
-                r["afid"],
-                f"https://ror.org/{r['ror_id']}" if r["ror_id"] else "",
-                r["acronym"],
-                r["institution_name"],
-                r["category"],
-                r["inst_type"],
-                r["city"],
-                run["year"],
-                run["subj_area"],
-                r["total_results"],
-                r["query_used"],
-            ]
-            for idx, r in enumerate(items, start=1)
-        ]
+        has_monthly = any(int(y["month"] or 0) > 0 for y in yearly_items) if yearly_items else False
+        if yearly_items:
+            if has_monthly:
+                distinct_periods = sorted(
+                    {
+                        y["period_key"] or f"{int(y['year']):04d}-{int(y['month'] or 1):02d}"
+                        for y in yearly_items
+                    }
+                )
+            else:
+                distinct_periods = [str(yr) for yr in sorted({int(y["year"]) for y in yearly_items})]
+        else:
+            distinct_periods = []
 
-        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"Scopus_Comparison_{run['year']}_{run['subj_area']}")
+        is_multi = bool(run["is_multi_year"]) or len(distinct_periods) > 1
+
+        if is_multi and distinct_periods:
+            if layout == "long":
+                if has_monthly:
+                    headers = [
+                        "Entity_UID",
+                        "Scopus_AFID",
+                        "ROR_ID",
+                        "Acronym",
+                        "Institution_Label",
+                        "Category",
+                        "Type",
+                        "City",
+                        "Period",
+                        "Year",
+                        "Month",
+                        "Subject_Area",
+                        "Publications",
+                        "Scopus_Query",
+                    ]
+                    rows = [
+                        [
+                            yr["entity_uid"],
+                            yr["afid"],
+                            f"https://ror.org/{yr['ror_id']}" if yr["ror_id"] else "",
+                            yr["acronym"],
+                            yr["institution_name"],
+                            yr["category"],
+                            yr["inst_type"],
+                            yr["city"],
+                            yr["period_key"] or f"{int(yr['year']):04d}-{int(yr['month'] or 1):02d}",
+                            yr["year"],
+                            yr["month"],
+                            run["subj_area"],
+                            yr["total_results"],
+                            yr["query_used"],
+                        ]
+                        for yr in yearly_items
+                    ]
+                else:
+                    headers = [
+                        "Entity_UID",
+                        "Scopus_AFID",
+                        "ROR_ID",
+                        "Acronym",
+                        "Institution_Label",
+                        "Category",
+                        "Type",
+                        "City",
+                        "Year",
+                        "Subject_Area",
+                        "Publications",
+                        "Scopus_Query",
+                    ]
+                    rows = [
+                        [
+                            yr["entity_uid"],
+                            yr["afid"],
+                            f"https://ror.org/{yr['ror_id']}" if yr["ror_id"] else "",
+                            yr["acronym"],
+                            yr["institution_name"],
+                            yr["category"],
+                            yr["inst_type"],
+                            yr["city"],
+                            yr["year"],
+                            run["subj_area"],
+                            yr["total_results"],
+                            yr["query_used"],
+                        ]
+                        for yr in yearly_items
+                    ]
+                safe_name = re.sub(
+                    r"[^a-zA-Z0-9_-]+", "_", f"Scopus_Timeline_Long_{run['year']}_{run['subj_area']}"
+                )
+            else:
+                period_map: dict[str, dict[str, int]] = {}
+                for yr in yearly_items:
+                    k = yr["entity_uid"] or yr["institution_name"]
+                    m_i = int(yr["month"] or 0)
+                    pkey = yr["period_key"] or (f"{int(yr['year']):04d}-{m_i:02d}" if m_i > 0 else str(yr["year"]))
+                    period_map.setdefault(k, {})[pkey] = int(yr["total_results"] or 0)
+
+                headers = (
+                    [
+                        "Rank",
+                        "Entity_UID",
+                        "Scopus_AFID",
+                        "ROR_ID",
+                        "Acronym",
+                        "Institution_Label",
+                        "Category",
+                        "Type",
+                        "City",
+                        "Subject_Area",
+                    ]
+                    + list(distinct_periods)
+                    + ["Total_Period", "Delta_First_Last", "Growth_Pct"]
+                )
+                rows = []
+                p_first, p_last = distinct_periods[0], distinct_periods[-1]
+                for idx, r in enumerate(items, start=1):
+                    k = r["entity_uid"] or r["institution_name"]
+                    ent_pm = period_map.get(k, {})
+                    p_vals = [ent_pm.get(p, 0) for p in distinct_periods]
+                    v_first = ent_pm.get(p_first, 0)
+                    v_last = ent_pm.get(p_last, 0)
+                    delta = v_last - v_first
+                    growth_str = f"{((delta / v_first) * 100):.1f}%" if v_first > 0 else ""
+                    rows.append(
+                        [
+                            idx,
+                            r["entity_uid"],
+                            r["afid"],
+                            f"https://ror.org/{r['ror_id']}" if r["ror_id"] else "",
+                            r["acronym"],
+                            r["institution_name"],
+                            r["category"],
+                            r["inst_type"],
+                            r["city"],
+                            run["subj_area"],
+                            *p_vals,
+                            sum(p_vals),
+                            delta,
+                            growth_str,
+                        ]
+                    )
+                safe_name = re.sub(
+                    r"[^a-zA-Z0-9_-]+", "_", f"Scopus_Timeline_Matrix_{run['year']}_{run['subj_area']}"
+                )
+        else:
+            headers = [
+                "Rank",
+                "Entity_UID",
+                "Scopus_AFID",
+                "ROR_ID",
+                "Acronym",
+                "Institution_Label",
+                "Category",
+                "Type",
+                "City",
+                "Year",
+                "Subject_Area",
+                "Total_Results",
+                "Scopus_Query",
+            ]
+            rows = [
+                [
+                    idx,
+                    r["entity_uid"],
+                    r["afid"],
+                    f"https://ror.org/{r['ror_id']}" if r["ror_id"] else "",
+                    r["acronym"],
+                    r["institution_name"],
+                    r["category"],
+                    r["inst_type"],
+                    r["city"],
+                    run["year"],
+                    run["subj_area"],
+                    r["total_results"],
+                    r["query_used"],
+                ]
+                for idx, r in enumerate(items, start=1)
+            ]
+            safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"Scopus_Comparison_{run['year']}_{run['subj_area']}")
+
         if fmt == "xlsx":
-            raw = generate_xlsx_bytes("Scopus_Comparison", headers, rows)
+            raw = generate_xlsx_bytes("Scopus_Timeline" if is_multi else "Scopus_Comparison", headers, rows)
             return self._send_bytes(
                 raw,
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
