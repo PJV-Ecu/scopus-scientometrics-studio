@@ -24,8 +24,8 @@
         </svg>
       </div>
       <div>
-        <h1>Scopus Scientometrics Studio</h1>
-        <p class="subtitle">Resolución Canónica de Entidades (Scopus AF-ID &amp; ROR) &amp; Gráficos de Publicación</p>
+        <h1>Scopus Scientometrics Studio <span class="version-badge" id="appVersionBadge">v1.1</span></h1>
+        <p class="subtitle">Resolución Canónica (Scopus AF-ID &amp; ROR) · Series de Tiempo Multianuales &amp; Gráficos</p>
       </div>
     </div>
 
@@ -82,7 +82,10 @@
           <div class="card">
             <div class="card-header">
               <h2>1. Conjuntos de Datos / Consultas</h2>
-              <button id="btnOpenNewComparison" class="btn btn-sm btn-primary">+ Nueva Consulta Scopus</button>
+              <div class="header-btn-group">
+                <button id="btnOpenCombineRuns" class="btn btn-sm btn-outline" title="Fusionar evaluaciones de distintos años en una línea de tiempo">🔗 Combinar Años</button>
+                <button id="btnOpenNewComparison" class="btn btn-sm btn-primary">+ Nueva Consulta</button>
+              </div>
             </div>
             <div class="form-group">
               <label for="selectComparisonRun">Evaluación activa:</label>
@@ -92,33 +95,99 @@
             <div class="btn-row">
               <a id="btnExportCompCsv" class="btn btn-sm btn-outline" href="#" download>⬇ CSV</a>
               <a id="btnExportCompXlsx" class="btn btn-sm btn-outline" href="#" download>⬇ Excel (.xlsx)</a>
+              <a id="btnExportCompLongCsv" class="btn btn-sm btn-outline hidden" href="#" download title="Formato largo (Entidad × Año) ideal para R / ggplot2">⬇ CSV Tidy (R)</a>
               <button id="btnDeleteCompRun" class="btn btn-sm btn-ghost-danger"
                 title="Eliminar esta consulta">🗑</button>
             </div>
           </div>
 
-          <!-- Collapsible Live Scopus Multi-Institution Query Builder -->
+          <!-- Collapsible Combine Saved Runs into Multi-Year Timeline Card -->
+          <div id="combineRunsCard" class="card accent-card hidden">
+            <div class="card-header">
+              <h2>Combinar Evaluaciones en Línea de Tiempo</h2>
+              <button id="btnCloseCombineRuns" class="btn-close" title="Cerrar">✕</button>
+            </div>
+            <p class="helper-text">
+              Selecciona 2 o más evaluaciones guardadas de distintos años para unirlas por identificador (<code>AF-ID</code> / <code>ROR</code>) en una serie temporal sin consumir cuota API.
+            </p>
+            <div class="form-group">
+              <label for="combineRunsTitle">Título de la serie combinada (opcional):</label>
+              <input type="text" id="combineRunsTitle" class="input-text" placeholder="Ej. Evolución Productividad Scopus (2024–2026)" />
+            </div>
+            <div class="form-group">
+              <label>Evaluaciones disponibles para fusionar:</label>
+              <div id="combineRunsChecklist" class="checklist-box"></div>
+            </div>
+            <button id="btnExecuteCombineRuns" type="button" class="btn btn-primary btn-block">
+              🔗 Generar Línea de Tiempo Combinada
+            </button>
+            <div id="combineRunsAlertBox" class="alert-box hidden"></div>
+          </div>
+
+          <!-- Collapsible Live Scopus Multi-Institution & Multi-Year Query Builder -->
           <div id="newComparisonCard" class="card accent-card hidden">
             <div class="card-header">
-              <h2>Consulta por Identificadores (AF-ID / ROR)</h2>
+              <h2>Consulta por Identificadores (Anual / Serie Temporal)</h2>
               <button id="btnCloseNewComparison" class="btn-close" title="Cerrar">✕</button>
             </div>
 
             <div class="form-group">
               <label for="compQueryTitle">Título del reporte:</label>
               <input type="text" id="compQueryTitle" class="input-text"
-                placeholder="Ej. Productividad Científica por AF-ID / ROR (2025)" />
+                placeholder="Ej. Evolución de Productividad Científica Scopus (2022–2026)" />
             </div>
 
             <div class="form-row-2">
               <div class="form-group">
-                <label for="compQueryYear">Año (o rango):</label>
-                <input type="text" id="compQueryYear" class="input-text" value="2025" placeholder="2025 o 2020-2025" />
+                <label for="compQueryYear">Años (<span id="selectedYearsBadge">5 años</span>):</label>
+                <input type="text" id="compQueryYear" class="input-text" value="2022-2026" placeholder="Ej. 2022-2026 o 2020, 2023, 2025" />
               </div>
               <div class="form-group">
                 <label for="compQuerySubj">Área temática Scopus:</label>
                 <select id="compQuerySubj" class="input-select"></select>
               </div>
+            </div>
+
+            <div class="form-group">
+              <label>Selección rápida de años (clic para activar/desactivar cada año):</label>
+              <div class="preset-pills" id="yearPresetPills">
+                <button type="button" class="pill-btn year-preset-btn" data-ypreset="2022-2026">Últimos 5 (2022–26)</button>
+                <button type="button" class="pill-btn year-preset-btn" data-ypreset="2017-2026">10 años (2017–26)</button>
+                <button type="button" class="pill-btn year-preset-btn" data-ypreset="2020-2025">2020–2025</button>
+                <button type="button" class="pill-btn year-preset-btn" data-ypreset="2026">Solo 2026</button>
+                <button type="button" class="pill-btn year-preset-btn" data-ypreset="2025">Solo 2025</button>
+              </div>
+              <div class="year-chips-grid" id="yearChipsContainer"></div>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 8px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="compEnableMonths" />
+                <span>🗓️ Elegir / atomizar por <strong>meses</strong> dentro de los años seleccionados</span>
+              </label>
+              <div id="monthSelectorPanel" class="month-selector-panel hidden">
+                <div class="month-panel-header">
+                  <span>Meses incluidos (<strong id="selectedMonthsBadge">12 meses: Ene–Dic</strong>):</span>
+                  <span id="monthlyPointCountTag" class="timeline-tag">60 periodos</span>
+                </div>
+                <div class="preset-pills" id="monthPresetPills">
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="1-12">Todos (Ene–Dic)</button>
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="1-6">S1 (Ene–Jun)</button>
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="7-12">S2 (Jul–Dic)</button>
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="1-3">T1</button>
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="4-6">T2</button>
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="7-9">T3</button>
+                  <button type="button" class="pill-btn month-preset-btn" data-mpreset="10-12">T4</button>
+                </div>
+                <div class="month-chips-grid" id="monthChipsContainer"></div>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 8px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="compTimelineBreakdown" checked />
+                <span>📈 Desglosar periodo por periodo (generar <strong>Línea de Tiempo</strong> por institución)</span>
+              </label>
             </div>
 
             <div class="form-row-2">
@@ -170,7 +239,10 @@
               <div class="form-group">
                 <label for="chartTypeSelect">Tipo de gráfico:</label>
                 <select id="chartTypeSelect" class="input-select">
-                  <option value="lollipop">Lollipop Horizontal (Clásico Scopus)</option>
+                  <option value="timeline">📈 Línea de Tiempo por Entidad (Timeline)</option>
+                  <option value="heatmap">🟦 Mapa de Calor Temporal (Entidad × Periodo)</option>
+                  <option value="yearly_bars">📊 Evolución Temporal Agregada (Sector / Total)</option>
+                  <option value="lollipop" selected>Lollipop Horizontal (Clásico Scopus)</option>
                   <option value="hbar">Barras Horizontales</option>
                   <option value="vbar">Columnas Verticales (ggplot)</option>
                   <option value="radial">Circular / Radial Bar Plot</option>
@@ -191,14 +263,46 @@
               </div>
             </div>
 
+            <!-- Timeline & Multi-Year Specific Options -->
+            <div id="timelineOptionsRow" class="form-row-2 hidden">
+              <div class="form-group">
+                <label for="timelineMetricSelect">Métrica temporal:</label>
+                <select id="timelineMetricSelect" class="input-select">
+                  <option value="annual">Publicaciones por periodo (Anual / Mensual)</option>
+                  <option value="cumulative">Acumulado en el periodo</option>
+                  <option value="share">Participación por periodo (% del grupo)</option>
+                  <option value="index100">Índice de crecimiento (Base = 100)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="timelineCurveSelect">Estilo de curva:</label>
+                <select id="timelineCurveSelect" class="input-select">
+                  <option value="monotone">Curva suave monotónica</option>
+                  <option value="linear">Segmentos rectos</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="yearSliceRow" class="form-group hidden">
+              <label for="chartYearSliceSelect">Corte temporal a graficar en ranking:</label>
+              <select id="chartYearSliceSelect" class="input-select">
+                <option value="TOTAL">Total acumulado del periodo</option>
+              </select>
+            </div>
+
             <div class="form-group">
-              <label for="chartLabelModeSelect">Identificación de entidades en el eje:</label>
+              <label for="chartLabelModeSelect">Identificación de entidades en el eje / leyenda:</label>
               <select id="chartLabelModeSelect" class="input-select">
                 <option value="name_acr">Acrónimo — Etiqueta canónica (ej. IPIAP — Inst. Púb...)</option>
                 <option value="acr_id">Acrónimo + Identificador (ej. UDLA · AF-ID:60104441)</option>
                 <option value="id_only">Solo Identificador Persistente (AF-ID / ROR)</option>
                 <option value="name">Solo Etiqueta Institucional</option>
               </select>
+            </div>
+
+            <div class="form-group">
+              <label for="chartEntityFocusInput">Comparar entidades específicas (opcional — acrónimos, AF-ID o ROR):</label>
+              <input type="text" id="chartEntityFocusInput" class="input-text input-sm" placeholder="Ej. UDLA, USFQ, ESPOL, EPN (vacío = usar Top N)" />
             </div>
 
             <div class="form-group">
@@ -227,6 +331,8 @@
                 <label for="chartTopN">Mostrar Top N:</label>
                 <select id="chartTopN" class="input-select">
                   <option value="999">Todas</option>
+                  <option value="5">Top 5</option>
+                  <option value="8">Top 8</option>
                   <option value="10">Top 10</option>
                   <option value="15">Top 15</option>
                   <option value="25">Top 25</option>
@@ -332,7 +438,7 @@
             </div>
             <div class="table-scroll">
               <table class="data-table" id="comparisonDataTable">
-                <thead>
+                <thead id="comparisonTableHead">
                   <tr>
                     <th>#</th>
                     <th>Identificadores (AF-ID / ROR)</th>

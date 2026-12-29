@@ -1,5 +1,6 @@
-# Scopus Scientometrics & Aesthetic Graph Studio 📊
+# Scopus Scientometrics & Aesthetic Graph Studio 📊 (v1.1)
 
+[![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-teal.svg)](#)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Python: 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 
@@ -18,10 +19,16 @@ Built with a **zero-dependency Python 3.10+ standard library backend** and an in
   - Pure `AF-ID(...)` Scopus queries whenever an entity has a curated Scopus institutional profile (`60xxxxxx`), with automatic live `AF-ID` discovery & caching via Elsevier's API and ROR-backed disambiguated fallback for unprofiled entities.
   - Harvest complete publication catalogs (titles, journals, publication dates, ISSN/ISBN, authors, co-affiliations, and DOIs), isolating institutional authors directly by `AF-ID`.
 
+- **Multi-Year & Month-Atomized Productivity Timelines *(New in v1.1)***:
+  - Select contiguous year ranges (e.g., `2022-2026`, `2017-2026`) or custom multi-year sets via one-click presets and interactive year chips, **atomize or filter by months (`Ene`–`Dic`, semesters, quarters, or custom months) within the selected years**, or merge previously saved evaluations into a time series without using API quota.
+  - Facet-accelerated Scopus `pubyear` retrieval for annual series plus lossless `prism:coverDate` (`YYYY-MM`) monthly aggregation across all Elsevier API tiers.
+  - **Time-Series Visualizations**: Institutional **Timeline Graphs** (`YYYY` or `YYYY-MM`, monotone cubic splines or linear trajectories with collision-free direct labels, period counts, cumulative totals, period group share `%`, and base-100 growth index), **Temporal Heatmaps** (`Entity × Year/Month`), and **Temporal Sector Evolution Bars**.
+  - **Pivot & Tidy R Exports**: Annual and monthly pivot tables with inline sparklines and growth metrics, exportable as wide **Matrix Excel (`.xlsx`) / CSV** or **Tidy Long CSV** (`Period`, `Year`, `Month`) ready for `R` / `ggplot2`.
+
 - **Publication-Ready Aesthetic Graphs**:
-  - **Graph Types**: Horizontal Lollipop (`geom_segment` + `geom_point`), Ranked Bars, Vertical Columns, Circular Radial Charts, and City/Sector aggregations.
+  - **Graph Types**: Institutional Timelines, Temporal Heatmaps, Annual Evolution Columns, Horizontal Lollipop (`geom_segment` + `geom_point`), Ranked Bars, Vertical Columns, Circular Radial Charts, and City/Sector aggregations.
   - **Curated Themes**: *Pomological Painted* (watercolor parchment & `Bears` palette), *Solarized Light & Dark*, *Nature/Editorial*, and *Viridis*.
-  - **Customizable Layouts**: Live adjustment of titles, labels, reference thresholds (`xintercept`), sector filters (Public vs. Private), and top-$N$ rankings.
+  - **Customizable Layouts**: Live adjustment of titles, labels, specific entity focus filters, year slices, reference thresholds (`xintercept`), sector filters (Public vs. Private), and top-$N$ rankings.
 
 - **Word Clouds & Text Analytics**:
   - Generate collision-free spiral word clouds and frequency bar charts from **Article Titles**, **Journals**, **Collaborating Institutions**, or **Authors**.
